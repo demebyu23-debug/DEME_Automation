@@ -57,6 +57,13 @@ def normalize_tag(name):
     return " ".join(unicodedata.normalize("NFC", str(name or "")).lower().split())
 
 
+def bo_dau(name):
+    """Chữ thường, bỏ dấu tiếng Việt, gộp khoảng trắng: 'DNTN Lâm Kỳ Duyên' -> 'dntn lam ky duyen'."""
+    x = unicodedata.normalize("NFD", str(name or "").replace("đ", "d").replace("Đ", "D"))
+    x = "".join(ch for ch in x if unicodedata.category(ch) != "Mn")
+    return " ".join(x.lower().split())
+
+
 def chuan_mst(mst):
     """Bỏ mọi khoảng trắng trong MST (dấu cách thừa, dấu cách đặc biệt khi copy từ web)."""
     return "".join(str(mst or "").split())
@@ -85,20 +92,27 @@ COMPANY_FIELDS = ["MST", "Tên đơn vị", "Địa chỉ", "SĐT", "Email nhậ
 NGUONG_TEN_GIONG = 0.9  # độ giống tên đơn vị (0-1) để coi là cùng công ty khi MST khác nhau
 
 
-def cung_cong_ty(lark_fields, pos_fields):
-    """True nếu cụm công ty trên POS được phép ghi vào dòng Lark này."""
+def ly_do_cung_cong_ty(lark_fields, pos_fields):
+    """Trả về lý do coi là CÙNG công ty (được ghi cụm công ty từ POS), hoặc '' nếu là công ty khác. Kiểm tra theo thứ tự:
+    1. 'lark_trong'     : Lark chưa có thông tin công ty
+    2. 'cung_mst'       : MST trùng (so 10 số đầu, 13 số là chi nhánh)
+    3. 'giong_ten'      : tên đơn vị giống nhau khi BỎ DẤU (>= NGUONG_TEN_GIONG), kể cả khi MST khác hoặc Lark chưa có MST
+    4. 'lark_thieu_mst' : Lark có tên đơn vị (khác hẳn tên POS) nhưng CHƯA có MST, POS đã có MST -> điền lại cả cụm"""
     mst_l = chuan_mst(extract_text(lark_fields.get("MST")))
     mst_p = chuan_mst(pos_fields.get("MST"))
-    ten_l = normalize_tag(extract_text(lark_fields.get("Tên đơn vị")))
-    ten_p = normalize_tag(pos_fields.get("Tên đơn vị"))
+    ten_l = bo_dau(extract_text(lark_fields.get("Tên đơn vị")))     # so tên không tính dấu (sale hay gõ thiếu dấu)
+    ten_p = bo_dau(pos_fields.get("Tên đơn vị"))
 
-    # Lark chưa có thông tin công ty -> bổ sung bình thường
-    if not mst_l and not ten_l: return True
-    # Cùng MST (so 10 số đầu, 13 số là chi nhánh) -> cùng công ty, cho cập nhật các trường còn lại
-    if mst_l and mst_p and mst_l[:10] == mst_p[:10]: return True
-    # MST khác nhưng tên gần như y hệt -> sale sửa lỗi gõ MST / sửa nhẹ thông tin
-    if ten_l and ten_p and SequenceMatcher(None, ten_l, ten_p).ratio() >= NGUONG_TEN_GIONG: return True
-    return False
+    if not mst_l and not ten_l: return "lark_trong"
+    if mst_l and mst_p and mst_l[:10] == mst_p[:10]: return "cung_mst"
+    if ten_l and ten_p and SequenceMatcher(None, ten_l, ten_p).ratio() >= NGUONG_TEN_GIONG: return "giong_ten"
+    if not mst_l and mst_p: return "lark_thieu_mst"
+    return ""
+
+
+def cung_cong_ty(lark_fields, pos_fields):
+    """True nếu cụm công ty trên POS được phép ghi vào dòng Lark này."""
+    return bool(ly_do_cung_cong_ty(lark_fields, pos_fields))
 
 
 _khoa_lark = threading.Lock()
@@ -602,6 +616,7 @@ def main():
     moms_to_create = []
     records_to_update = []
     so_xoa_cong_ty = 0
+    so_dien_lai_mst = 0
 
     for lark_record in lark_roots:
         main_id = lark_record.get("main_id")
@@ -616,11 +631,14 @@ def main():
 
             # POS đang trả về công ty KHÁC với công ty đã điền trên Lark (khách đặt tiếp cho công ty thứ 2)
             # -> bỏ qua cả cụm công ty, giữ nguyên dữ liệu đơn này
-            bo_qua_cong_ty = pos_order["has_company"] and not cung_cong_ty(lark_fields, fields_to_apply)
+            ly_do_cung = ly_do_cung_cong_ty(lark_fields, fields_to_apply) if pos_order["has_company"] else ""
+            bo_qua_cong_ty = pos_order["has_company"] and not ly_do_cung
             if bo_qua_cong_ty:
                 print(f"   [GIỮ NGUYÊN] Đơn {main_id}: POS đang là công ty khác "
                       f"(POS: {fields_to_apply.get('MST')} / Lark: {extract_text(lark_fields.get('MST'))}), không ghi đè.")
 
+            dien_lai_mst = (pos_order["has_company"] and lark_has_company and not bo_qua_cong_ty
+                            and not chuan_mst(extract_text(lark_fields.get("MST"))) and bool(fields_to_apply.get("MST")))
             update_payload = {}
             for key, val in fields_to_apply.items():
                 if bo_qua_cong_ty and key in COMPANY_FIELDS: continue
@@ -647,6 +665,13 @@ def main():
 
             if chi_ca_nhan and lark_has_company and update_payload:
                 so_xoa_cong_ty += 1
+            if dien_lai_mst and update_payload.get("MST"):
+                so_dien_lai_mst += 1
+                ly_do_txt = {"giong_ten": f"tên giống POS khi bỏ dấu ('{fields_to_apply.get('Tên đơn vị')}')",
+                             "lark_thieu_mst": "tên khác POS nhưng Lark chưa có MST"}.get(ly_do_cung, ly_do_cung)
+                print(f"   [ĐIỀN LẠI MST] Đơn {main_id}: Lark có tên đơn vị "
+                      f"'{extract_text(lark_fields.get('Tên đơn vị'))}' nhưng chưa có MST -> điền MST {update_payload['MST']} "
+                      f"và cập nhật lại thông tin công ty từ POS. Lý do coi là cùng công ty: {ly_do_txt}.")
 
             # 3. MST sale tự điền trên Lark có khoảng trắng -> làm sạch
             mst_lark = extract_text(lark_fields.get("MST"))
@@ -676,6 +701,8 @@ def main():
     print(f"-> Chuẩn bị cập nhật {len(records_to_update)} dòng và tạo mới {len(moms_to_create)} đơn mẹ...")
     if so_xoa_cong_ty:
         print(f"-> Trong đó {so_xoa_cong_ty} đơn mẹ chỉ có thẻ VAT cá nhân sẽ bị xóa thông tin công ty.")
+    if so_dien_lai_mst:
+        print(f"-> Điền lại MST / thông tin công ty cho {so_dien_lai_mst} đơn mẹ (Lark có tên đơn vị nhưng chưa có MST).")
     updated_count = batch_execute_lark(headers, records_url, records_to_update, action="update") if records_to_update else 0
     added_moms_count = batch_execute_lark(headers, records_url, moms_to_create, action="create") if moms_to_create else 0
     print(f"   ({time.time() - t0:.0f} giây)")
