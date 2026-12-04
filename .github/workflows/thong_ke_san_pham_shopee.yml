@@ -1,0 +1,38 @@
+name: Thong ke san pham Shopee -> Lark
+
+on:
+  schedule:
+    - cron: "30 1 * * *"      # 08:30 giờ VN hằng ngày (01:30 UTC)
+  workflow_dispatch:
+    inputs:
+      from_date:
+        description: "Từ ngày (dd/mm/yyyy) - để trống cả 2 ô = chạy dữ liệu HÔM NAY"
+        required: false
+        default: ""
+      to_date:
+        description: "Đến ngày (dd/mm/yyyy) - để trống = đến hôm nay (khi đã nhập from_date)"
+        required: false
+        default: ""
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cai thu vien
+        run: pip install requests
+
+      - name: Chay thong ke
+        env:
+          LARK_APP_ID: ${{ secrets.LARK_APP_ID }}
+          LARK_APP_SECRET: ${{ secrets.LARK_APP_SECRET }}
+          PAGES_CONFIG_CSV_B64: ${{ secrets.PAGES_CONFIG_CSV_B64 }}
+          RUN_DATE_FROM: ${{ github.event.inputs.from_date }}
+          RUN_DATE_TO: ${{ github.event.inputs.to_date }}
+        run: python thong_ke_san_pham_shopee.py
