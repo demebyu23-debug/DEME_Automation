@@ -1,8 +1,6 @@
 name: Thong ke san pham Shopee -> Lark
 
 on:
-  schedule:
-    - cron: "30 1 * * *"      # 08:30 giờ VN hằng ngày (01:30 UTC)
   workflow_dispatch:
     inputs:
       from_date:
