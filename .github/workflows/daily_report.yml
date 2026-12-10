@@ -1,10 +1,6 @@
 name: Báo cáo ngày lead sales
 
 on:
-  schedule:
-    # GitHub dùng giờ UTC: 01:00 UTC = 08:00 giờ Việt Nam, chạy mỗi ngày.
-    # (Có thể trễ vài phút đến vài chục phút khi GitHub đông.)
-    - cron: "0 1 * * *"
   workflow_dispatch:            # chạy tay: Actions -> Daily Lark sales report -> Run workflow
     inputs:
       phan:
