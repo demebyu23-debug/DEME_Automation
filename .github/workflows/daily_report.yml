@@ -1,0 +1,72 @@
+name: Báo cáo ngày lead sales
+
+on:
+  schedule:
+    # GitHub dùng giờ UTC: 01:00 UTC = 08:00 giờ Việt Nam, chạy mỗi ngày.
+    # (Có thể trễ vài phút đến vài chục phút khi GitHub đông.)
+    - cron: "0 1 * * *"
+  workflow_dispatch:            # chạy tay: Actions -> Daily Lark sales report -> Run workflow
+    inputs:
+      phan:
+        description: "Chạy phần nào"
+        type: choice
+        options: [all, pos, ecom]
+        default: all
+      date:
+        description: "Coi như chạy vào ngày (YYYY-MM-DD, để trống = hôm nay)"
+        type: string
+        required: false
+      dry_run:
+        description: "Chạy thử (chỉ in log, không sửa tài liệu)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lark-daily-report
+  cancel-in-progress: false      # không chạy chồng 2 lần cùng lúc
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: bao_cao_ngay_lead_sale/lark_report
+    env:
+      TZ: Asia/Ho_Chi_Minh                 # để "hôm nay" tính theo giờ Việt Nam
+      PYTHONUNBUFFERED: "1"
+      LARK_APP_ID: ${{ secrets.LARK_APP_ID }}
+      LARK_APP_SECRET: ${{ secrets.LARK_APP_SECRET }}
+      LARK_BASE_APP_TOKEN: ${{ secrets.LARK_BASE_APP_TOKEN }}
+      # LARK_DOC_ID mặc định đã là tài liệu NgBId51qvosD9xxaTGSlZoDYgQb; muốn đổi thì mở dòng dưới và tạo biến LARK_DOC_ID
+      # LARK_DOC_ID: ${{ vars.LARK_DOC_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bao_cao_ngay_lead_sale/lark_report/requirements.txt
+
+      - name: Cài thư viện
+        run: pip install -r requirements.txt
+
+      - name: Chạy báo cáo
+        env:
+          IN_PHAN: ${{ inputs.phan }}
+          IN_DATE: ${{ inputs.date }}
+          IN_DRY: ${{ inputs.dry_run }}
+        run: |
+          args=(--phan "${IN_PHAN:-all}")
+          if [ -n "$IN_DATE" ]; then
+            args+=(--date "$IN_DATE")
+          fi
+          if [ "$IN_DRY" != "true" ]; then
+            args+=(--run)
+          fi
+          echo "python main.py ${args[*]}"
+          python main.py "${args[@]}"
