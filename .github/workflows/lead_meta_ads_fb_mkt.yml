@@ -4,7 +4,13 @@ on:
   schedule:
     # 20:00 UTC = 03:00 sáng giờ VN. GitHub thường chạy trễ vài tiếng -> thực tế khoảng 06:00-07:00.
     - cron: '0 20 * * *'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: 'Quét lại từ ngày (YYYY-MM-DD) đến hôm qua. Để trống = 15 ngày gần nhất'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: meta-daily-sync
@@ -13,7 +19,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 120
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -31,4 +37,5 @@ jobs:
           LONG_LIVED_TOKEN: ${{ secrets.LONG_LIVED_TOKEN }}
           LARK_APP_ID: ${{ secrets.LARK_APP_ID }}
           LARK_APP_SECRET: ${{ secrets.LARK_APP_SECRET }}
+          START_DATE: ${{ github.event.inputs.start_date }}
         run: python lead_meta_ads_fb_mkt.py sync

@@ -1,13 +1,17 @@
 """ĐỒNG BỘ TIẾP CẬN META (FACEBOOK / INSTAGRAM) -> LARK
 
 Cách chạy:
-  python meta_to_lark.py sync      Lấy tiếp cận organic / trả phí 15 ngày gần nhất của các kênh,
-                                   ghi vào bảng Lark riêng của từng kênh (lịch hằng ngày).
-  python meta_to_lark.py refresh   Đổi LONG_LIVED_TOKEN của Meta sang token mới và lưu lại
-                                   vào GitHub Secret (lịch hằng tháng).
+  python lead_meta_ads_fb_mkt.py sync
+        Lấy tiếp cận organic / trả phí 15 ngày gần nhất của các kênh (đến hôm qua),
+        ghi vào bảng Lark riêng của từng kênh (lịch hằng ngày).
+  python lead_meta_ads_fb_mkt.py sync 2026-11-01
+        Quét lại từ ngày chỉ định (YYYY-MM-DD) đến hôm qua.
+        Cũng có thể truyền qua biến môi trường START_DATE (dùng cho GitHub Actions chạy tay).
+  python lead_meta_ads_fb_mkt.py refresh
+        Đổi LONG_LIVED_TOKEN của Meta sang token mới và lưu lại vào GitHub Secret (lịch hằng tháng).
 
 Biến môi trường (GitHub Secrets):
-  sync:    LONG_LIVED_TOKEN, LARK_APP_ID, LARK_APP_SECRET
+  sync:    LONG_LIVED_TOKEN, LARK_APP_ID, LARK_APP_SECRET   (tuỳ chọn: START_DATE)
   refresh: LONG_LIVED_TOKEN, META_APP_ID, META_APP_SECRET, GH_TOKEN, REPO
 """
 import os, sys, time, requests
@@ -17,7 +21,8 @@ from datetime import datetime, timedelta, timezone
 # CẤU HÌNH
 # ══════════════════════════════════════════════════════════════
 TZ_VN       = timezone(timedelta(hours=7))
-DAYS_BACK   = 15          # lấy dữ liệu N ngày gần nhất (tính đến hôm qua)
+DAYS_BACK   = 15          # mặc định lấy N ngày gần nhất (tính đến hôm qua)
+MAX_RANGE   = 90          # quét lại quá số ngày này thì in cảnh báo (Meta giới hạn dữ liệu cũ, chạy lâu)
 API_VER     = "v25.0"
 MAX_RETRIES = 3
 RETRY_DELAY = 2
@@ -33,6 +38,7 @@ COL_PAID        = "Tiếp cận trả phí"
 
 # Danh sách kênh: (tên hiển thị, loại fb/ig, Facebook Page ID, table ID trên Lark, tên cột organic)
 # Kênh IG dùng Facebook Page ID của page được liên kết với tài khoản IG đó.
+# Kênh IG không tìm thấy tài khoản liên kết sẽ được BỎ QUA (không làm job báo lỗi).
 KENH = [
     ("FB DEME",           "fb", "100117591539391", "tblu6qHjKQF3NoX0", "Tiếp cận OG"),
     ("FB DEME Uniform",   "fb", "106870042472196", "tbl8ACabODZnNS7O", "Tiếp cận OG"),
@@ -56,8 +62,22 @@ def http(method: str, url: str, **kw) -> dict:
             time.sleep(RETRY_DELAY * (attempt + 1))
     return {"error": {"message": "Lỗi mạng sau nhiều lần thử"}}
 
-def get_dates(days_back=DAYS_BACK) -> list[str]:
+def get_dates(days_back: int = DAYS_BACK, start_date: str = "") -> list[str]:
+    """Danh sách ngày (YYYY-MM-DD, giờ VN), luôn kết thúc ở HÔM QUA.
+    - Có start_date: từ start_date đến hôm qua.
+    - Không có: days_back ngày gần nhất."""
     now = datetime.now(TZ_VN)
+    yesterday = (now - timedelta(days=1)).date()
+    start_date = (start_date or "").strip()
+    if start_date:
+        try:
+            start = datetime.strptime(start_date, "%Y-%m-%d").date()
+        except ValueError:
+            raise SystemExit(f"🛑 Ngày bắt đầu '{start_date}' sai định dạng, cần YYYY-MM-DD (vd 2026-11-01).")
+        if start > yesterday:
+            raise SystemExit(f"🛑 Ngày bắt đầu {start} phải nhỏ hơn hoặc bằng hôm qua ({yesterday}).")
+        n = (yesterday - start).days
+        return [(start + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n + 1)]
     return sorted((now - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(1, days_back + 1))
 
 
@@ -204,11 +224,19 @@ def lark_batch(table_id: str, action: str, records: list[dict]) -> int:
 # ══════════════════════════════════════════════════════════════
 # SYNC
 # ══════════════════════════════════════════════════════════════
-def sync_kenh(name, loai, fb_id, table_id, col_og, dates) -> bool:
+def sync_kenh(name, loai, fb_id, table_id, col_og, dates):
+    """Trả True = OK, False = có lỗi, None = bỏ qua (kênh IG chưa liên kết)."""
     print(f"\n=== {name} ===")
     page_token = get_page_token(fb_id)
-    target = get_ig_id(fb_id, page_token) if loai == "ig" else fb_id
-    fetch = fetch_ig if loai == "ig" else fetch_fb
+    if loai == "ig":
+        try:
+            target = get_ig_id(fb_id, page_token)
+        except RuntimeError as e:
+            print(f"   ⚠️  Bỏ qua {name}: {e}")
+            return None          # bỏ qua, không làm job báo lỗi
+        fetch = fetch_ig
+    else:
+        target, fetch = fb_id, fetch_fb
 
     index = date_index(table_id)
     to_create, to_update, fail = [], [], 0
@@ -241,8 +269,14 @@ def run_sync():
     thieu = [k for k in ("LONG_LIVED_TOKEN", "LARK_APP_ID", "LARK_APP_SECRET") if not os.getenv(k, "").strip()]
     if thieu:
         raise SystemExit(f"🛑 Thiếu biến môi trường: {', '.join(thieu)} (kiểm tra secret và phần env trong file yml).")
-    dates = get_dates()
-    print(f"🚀 Lấy dữ liệu {dates[0]} → {dates[-1]} cho {len(KENH)} kênh")
+
+    # Ngày bắt đầu: ưu tiên tham số dòng lệnh, sau đó biến môi trường START_DATE (rỗng = mặc định 15 ngày)
+    start_date = (sys.argv[2] if len(sys.argv) > 2 else os.getenv("START_DATE", "")).strip()
+    dates = get_dates(start_date=start_date)
+    if len(dates) > MAX_RANGE:
+        print(f"⚠️  Khoảng quét {len(dates)} ngày, dài hơn {MAX_RANGE} ngày: có thể chạy lâu, và Meta có thể không còn dữ liệu quá cũ.")
+    kieu = f"quét lại từ {start_date}" if start_date else f"{DAYS_BACK} ngày gần nhất"
+    print(f"🚀 Lấy dữ liệu {dates[0]} → {dates[-1]} ({len(dates)} ngày, {kieu}) cho {len(KENH)} kênh")
 
     ket_qua = {}
     for name, loai, fb_id, table_id, col_og in KENH:
@@ -254,8 +288,9 @@ def run_sync():
 
     print("\n📋 TỔNG KẾT")
     for name, ok in ket_qua.items():
-        print(f"   {'✅' if ok else '❌'} {name}")
-    if not all(ket_qua.values()):
+        icon = "⏭️ (bỏ qua)" if ok is None else ("✅" if ok else "❌")
+        print(f"   {icon} {name}")
+    if any(v is False for v in ket_qua.values()):
         sys.exit(1)
 
 
@@ -312,4 +347,4 @@ if __name__ == "__main__":
     elif mode == "refresh":
         run_refresh()
     else:
-        raise SystemExit("Cách dùng: lead_meta_ads_fb_mkt.py [sync|refresh]")
+        raise SystemExit("Cách dùng: lead_meta_ads_fb_mkt.py [sync [YYYY-MM-DD] | refresh]")
