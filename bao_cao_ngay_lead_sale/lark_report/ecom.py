@@ -18,7 +18,8 @@ REP_FIELDS = {"lead": "Lead tiếp nhận", "lzcd": "Lead zalo chuyển đổi",
 E_COUNT_KEYS = list(REP_FIELDS)
 # Công thức tỉ lệ (tử, mẫu). Thực tế: CR2 = Đơn QL / QL chốt. Mục tiêu: CR2 = Đơn QL / QL
 RDEF_TT = {"cr": ("don", "lead"), "cr1": ("ql", "lz"), "cr2": ("donql", "qlchot"), "cr3": ("lzcd", "lead"),
-           "cr4": ("don", "lz"), "vps": ("dt", "don"), "vpl": ("dt", "lead")}
+           "cr4": ("don", "lz"), "vps": ("dt", "don"), "vpl": ("dt", "lead"), "vplz": ("dt", "lz")}
+MONEY_RATIOS = ("vps", "vpl", "vplz")      # chỉ số tiền / đơn vị: ghi số đồng đầy đủ (không làm tròn k/tr)
 
 
 RDEF_MT = dict(RDEF_TT, cr2=("donql", "ql"))
@@ -26,7 +27,8 @@ CUM = {"lead", "lzcd", "lz", "ql", "qlchot", "donql", "don", "dt", "dk"}       #
 
 HEAD = {"dt": "Doanh thu", "lead": "Lead", "lzcd": "Lead Zalo CĐ", "lz": "Lead Zalo TN", "ql": "QL",
         "qlchot": "QL chốt", "donql": "Đơn QL", "don": "Đơn hàng", "cr": "CR", "cr1": "CR1", "cr2": "CR2",
-        "cr3": "CR3", "cr4": "CR4", "vps": "VPS", "vpl": "VPL"}
+        "cr3": "CR3", "cr4": "CR4", "vps": "VPS",
+        "vpl": "VPL Ecom", "vplz": "VPL Zalo"}
 
 
 # ======================= ĐỌC DỮ LIỆU =======================
@@ -76,7 +78,7 @@ def ratios(d, mt=False):
 def rf(key, C, r, defs, const_den=None):
     """Công thức tỉ lệ trong cùng dòng r. const_den: mẫu số là số cố định (khi bảng không có cột đó)."""
     a, b = defs[key]
-    nd = 0 if key in ("vps", "vpl") else 4
+    nd = 0 if key in MONEY_RATIOS else 4
     if a not in C:
         return ""
     if b in C:
@@ -99,14 +101,14 @@ def change_row(t, C, r, r_new, r_old, skip=()):
 
 # ---------- Bảng 1: Mục tiêu team ----------
 T1_KEYS = ["thang", "dt", "lead", "lzcd", "lz", "ql", "donql", "don", "cr", "cr1", "cr2", "cr3", "cr4",
-           "vps", "vpl", "ns", "dtns", "leadns"]
+           "vps", "vpl", "vplz", "ns", "dtns", "leadns"]
 
 
 T1_HEAD = dict(HEAD, thang="Tháng", ns="Nhân sự", dtns="Doanh thu / nhân sự", leadns="Lead / nhân sự")
 
 
 def build_t1(cur_key, prev_key, mt_team, tt_prev, n_cur, n_prev):
-    t = Table(4, 1 + len(T1_KEYS), label_w=80)
+    t = Table(4, 1 + len(T1_KEYS), label_w=80, w=95)
     t.put(1, 1, "Luồng", S(NAVY, WHITE, True))
     C = {}
     for j, k in enumerate(T1_KEYS, 2):
@@ -120,7 +122,7 @@ def build_t1(cur_key, prev_key, mt_team, tt_prev, n_cur, n_prev):
         for k in ("dt", "lead", "lzcd", "lz", "ql", "donql", "don"):
             v = data.get(k)
             t.put(r, C[k], "" if v is None else round(v), S(fmt=NUM, h=2))
-        for k in ("cr", "cr1", "cr2", "cr3", "cr4", "vps", "vpl"):
+        for k in ("cr", "cr1", "cr2", "cr3", "cr4", "vps", "vpl", "vplz"):
             t.put(r, C[k], rf(k, C, r, defs, const_den=data.get("qlchot")), S(fmt=fmt_k(k), h=2))
         t.put(r, C["ns"], n, S(fmt=NUM, h=2))
         t.put(r, C["dtns"], F(f'IFERROR(ROUND({ref(C["dt"], r)}/{ref(C["ns"], r)},0),"")'), S(fmt=NUM, h=2))
@@ -131,11 +133,11 @@ def build_t1(cur_key, prev_key, mt_team, tt_prev, n_cur, n_prev):
 
 
 # ---------- Bảng 2: Mục tiêu từng sale ----------
-T2_KEYS = ["dt", "lead", "lzcd", "lz", "ql", "donql", "don", "cr", "cr1", "cr2", "cr3", "cr4", "vps", "vpl"]
+T2_KEYS = ["dt", "lead", "lzcd", "lz", "ql", "donql", "don", "cr", "cr1", "cr2", "cr3", "cr4", "vps", "vpl", "vplz"]
 
 
 def build_t2(sales, mts, tts, cur_m, prev_m):
-    t = Table(2 + 3 * len(sales), 2 + len(T2_KEYS), label_w=130)
+    t = Table(2 + 3 * len(sales), 2 + len(T2_KEYS), label_w=130, w=95)
     t.widths[2] = 80
     t.put(1, 1, "Sale", S(TEAL, WHITE, True))
     t.put(1, 2, "Tháng", S(TEAL, WHITE, True))
@@ -187,7 +189,7 @@ def build_t2(sales, mts, tts, cur_m, prev_m):
 # ---------- Bảng 3: Kết quả Team Ecom (tích lũy tháng) ----------
 T3_ITEMS = [("Leads", "lead"), ("Lead Zalo CĐ", "lzcd"), ("Lead Zalo TN", "lz"), ("QL", "ql"), ("QL chốt", "qlchot"),
             ("Đơn QL", "donql"), ("Đơn hàng", "don"), ("CR", "cr"), ("CR1", "cr1"), ("CR2", "cr2"), ("CR3", "cr3"),
-            ("CR4", "cr4"), ("VPS", "vps"), ("VPL", "vpl"), ("Doanh thu", "dt"), ("Doanh thu dự kiến", "dk")]
+            ("CR4", "cr4"), ("VPS", "vps"), ("VPL Ecom", "vpl"), ("VPL Zalo", "vplz"), ("Doanh thu", "dt"), ("Doanh thu dự kiến", "dk")]
 
 
 def build_t3(rep, dim, kq, mt):
@@ -215,7 +217,7 @@ def build_t3(rep, dim, kq, mt):
         # Kết quả
         if k in RDEF_TT:
             a, b = RDEF_TT[k]
-            nd = 0 if k in ("vps", "vpl") else 4
+            nd = 0 if k in MONEY_RATIOS else 4
             v = F(f'IFERROR(ROUND(C{row[a]}/C{row[b]},{nd}),"")')
             kv = kq_r[k]
         else:
@@ -226,7 +228,7 @@ def build_t3(rep, dim, kq, mt):
         mv = None
         if k in RDEF_MT:
             a, b = RDEF_MT[k]
-            nd = 0 if k in ("vps", "vpl") else 4
+            nd = 0 if k in MONEY_RATIOS else 4
             v = F(f'IFERROR(ROUND(D{row[a]}/D{row[b]},{nd}),"")')
             mv = mt_r[k]
         elif k == "dk":
@@ -241,12 +243,13 @@ def build_t3(rep, dim, kq, mt):
         dg, p_ = danh_gia_month(kv, mv, k in CUM, frac) if kv is not None else ("", None)
         t.put(r, 5, F(f'IFERROR(ROUND(C{r}/D{r},4),"")') if mv else "",
               S(YELLOW if lech10(p_) else WHITE, bold=True, h=2, fmt=PCT))
+        t.dyn.add((r, 5))
         t.put(r, 6, dg, S(h=2))
     return t
 
 
 # ---------- Bảng 4: Kết quả ngày team / Kết quả ngày từng sale ----------
-D_KEYS = ["dt", "lead", "lzcd", "lz", "ql", "qlchot", "donql", "don", "cr", "cr1", "cr2", "cr3", "cr4", "vps", "vpl"]
+D_KEYS = ["dt", "lead", "lzcd", "lz", "ql", "qlchot", "donql", "don", "cr", "cr1", "cr2", "cr3", "cr4", "vps", "vpl", "vplz"]
 
 
 def daily_target(k, mt):
@@ -260,8 +263,8 @@ def daily_target(k, mt):
     if k == "cr":
         v = div(mt.get("don"), mt.get("lead"))
         return "" if v is None else round(v, 4)
-    if k in ("vps", "vpl"):
-        v = div(mt.get("dt"), mt.get("don" if k == "vps" else "lead"))
+    if k in MONEY_RATIOS:
+        v = div(mt.get("dt"), mt.get({"vps": "don", "vpl": "lead", "vplz": "lz"}[k]))
         return "" if v is None else round(v)
     return ""
 
@@ -272,7 +275,7 @@ def _num(x):
 
 def build_daily(day_counts, date_str, mt, sale=None, dim=30):
     off = 1 if sale else 0                       # bảng từng sale có thêm cột Sale
-    t = Table(6, 1 + off + len(D_KEYS), label_w=110)
+    t = Table(6, 1 + off + len(D_KEYS), label_w=110, w=95)
     t.put(1, 1, "NGÀY", S(NAVY, WHITE, True))
     if sale:
         t.put(1, 2, "Sale", S(NAVY, WHITE, True))
@@ -314,19 +317,20 @@ def build_daily(day_counts, date_str, mt, sale=None, dim=30):
         p_ = (a_ / b_) if (_num(a_) is not None and b_) else None
         t.put(5, c, F(f'IFERROR(ROUND({ref(c, 3)}/{ref(c, 4)},4),"")'),
               S(YELLOW if lech10(p_) else WHITE, h=2, fmt=PCT))
+        t.dyn.add((5, c))
         t.put(6, c, "", S())
     return t
 
 
 # ---------- Bảng 5: Tích lũy tháng từng sale ----------
-L_KEYS = ["lead", "lzcd", "lz", "ql", "qlchot", "donql", "don", "dt", "dk", "cr", "cr1", "cr2", "cr3", "cr4", "vps", "vpl"]
+L_KEYS = ["lead", "lzcd", "lz", "ql", "qlchot", "donql", "don", "dt", "dk", "cr", "cr1", "cr2", "cr3", "cr4", "vps", "vpl", "vplz"]
 
 
-L_HEAD = dict(HEAD, don="Đơn", dt="DT (tr)", dk="DT dự kiến (tr)", vps="VPS (k)", vpl="VPL (k)")
+L_HEAD = dict(HEAD, don="Đơn", dt="DT", dk="DT dự kiến")
 
 
 def build_luyke(rep, kq, dk, mt, dim=30):
-    t = Table(7, 1 + len(L_KEYS), label_w=150)
+    t = Table(7, 1 + len(L_KEYS), label_w=150, w=95)
     t.put(1, 1, "", S(NAVY))
     C = {}
     for j, k in enumerate(L_KEYS, 2):
@@ -340,32 +344,26 @@ def build_luyke(rep, kq, dk, mt, dim=30):
     t.put(5, 1, F(f'"MT theo tiến độ ("&{DONE}&"/"&{DAYS}&")"'), S(L_LAV, bold=True, h=0))
     t.put(6, 1, "% đạt", S(L_LAV, bold=True, h=0))
     t.put(7, 1, "Đánh giá", S(L_LAV, bold=True, h=0))
-    tr = lambda v: None if v is None else round(v / 1e6, 1)
+    full = lambda v: None if v is None else round(v)          # DT ghi số đồng đầy đủ (không đổi sang triệu)
     for k, c in C.items():
-        f_ = None if k in ("dt", "dk") else fmt_k(k)
+        f_ = fmt_k(k)
         # Kết quả
-        if k in ("vps", "vpl"):
-            a, b = RDEF_TT[k]
-            v = F(f'IFERROR(ROUND({ref(C[a], 3)}/{ref(C[b], 3)}*1000,0),"")')
-        elif k in RDEF_TT:
+        if k in RDEF_TT:
             v = rf(k, C, 3, RDEF_TT)
         elif k == "dt":
-            v = tr(kq.get("dt"))
+            v = full(kq.get("dt"))
         elif k == "dk":
-            v = tr(dk)
+            v = full(dk)
         else:
             v = kq.get(k)
         t.put(3, c, "" if v is None else v, S(bold=True, h=2, fmt=f_))
         # Mục tiêu
-        if k in ("vps", "vpl"):
-            a, b = RDEF_MT[k]
-            v = F(f'IFERROR(ROUND({ref(C[a], 4)}/{ref(C[b], 4)}*1000,0),"")')
-        elif k == "cr":
-            v = rf("cr", C, 4, RDEF_MT)
+        if k == "cr" or k in MONEY_RATIOS:
+            v = rf(k, C, 4, RDEF_MT)
         elif k == "lzcd":
             v = F(f'IFERROR(ROUND({ref(C["lead"], 4)}*{ref(C["cr3"], 4)},0),"")')
         elif k in ("dt", "dk"):
-            v = tr(mt.get("dt"))
+            v = full(mt.get("dt"))
         elif k == "qlchot":
             v = None
         elif k.startswith("cr"):
@@ -376,24 +374,24 @@ def build_luyke(rep, kq, dk, mt, dim=30):
         # MT theo tiến độ
         m = ref(c, 4)
         if k in CUM:
-            nd = 1 if k in ("dt", "dk") else 0
-            v = F(f'IF({m}="","",ROUND({m}*{DONE}/{DAYS},{nd}))')
+            v = F(f'IF({m}="","",ROUND({m}*{DONE}/{DAYS},0))')
         else:
             v = F(f'IF({m}="","",{m})')
         t.put(5, c, v, S(h=2, fmt=f_))
         if k in ("dt", "dk"):
-            a_ = tr(dk if k == "dk" else kq.get("dt"))
+            a_ = dk if k == "dk" else kq.get("dt")
         elif k in RDEF_TT:
             a_ = div(kq.get(RDEF_TT[k][0]), kq.get(RDEF_TT[k][1]))
         else:
             a_ = kq.get(k)
-        m_ = mt.get("dt") / 1e6 if k in ("dt", "dk") and mt.get("dt") else (
+        m_ = mt.get("dt") if k in ("dt", "dk") and mt.get("dt") else (
             div(mt.get(RDEF_MT[k][0]), mt.get(RDEF_MT[k][1])) if k in RDEF_MT else mt.get(k))
         if m_ and k in CUM:
             m_ = m_ * rep.day / dim
         p_ = (a_ / m_) if (isinstance(a_, (int, float)) and m_) else None
         t.put(6, c, F(f'IFERROR(ROUND({ref(c, 3)}/{ref(c, 5)},4),"")'),
               S(YELLOW if lech10(p_) else WHITE, h=2, fmt=PCT))
+        t.dyn.add((6, c))
         t.put(7, c, "", S())
     return t
 
@@ -405,7 +403,7 @@ def classify(sheet_blocks):
     sales = {}
     for b in sheet_blocks:
         ss, sid = split_sheet_token(b["sheet"]["token"])
-        g, _, _ = read_grid(ss, sid, "FormattedValue")
+        g = peek(ss, sid, "A1:B2")                       # chỉ cần 4 ô đầu để nhận diện bảng
         a1 = norm(cell_str(g[0][0])) if g and g[0] else ""
         b1 = norm(cell_str(g[0][1])) if g and len(g[0]) > 1 else ""
         a2 = norm(cell_str(g[1][0])) if len(g) > 1 and g[1] else ""
@@ -446,6 +444,13 @@ def find_pos_template_blocks(blocks):
         elif t.startswith("ket qua ngay") and "kqngay" not in want:
             want["kqngay"] = b
     return want
+
+
+def _write_pair(pair, tabs, name):
+    for b, t in zip(pair, tabs):
+        ss, sid = split_sheet_token(b["sheet"]["token"])
+        write_table(ss, sid, t, first=False)
+    print(f"   Đã cập nhật {name}.")
 
 
 # ======================= MAIN =======================
@@ -539,7 +544,7 @@ def main_ecom(run, run_day):
         if key in found:
             ss, sid = split_sheet_token(found[key]["sheet"]["token"])
             if run:
-                write_table(ss, sid, t, first=False, remerge=(key == "t2"))
+                write_table(ss, sid, t, first=False)
                 print(f"   Đã cập nhật: {name}")
             else:
                 t.preview(f"{name} (cập nhật):")
@@ -559,6 +564,7 @@ def main_ecom(run, run_day):
         ins.text(text_block(tplb.get("canhan"), "Kết quả cá nhân Ecom", fallback_type=4))
 
     # --- Từng sale ---
+    jobs = []                                                    # ghi các bảng sale cũ song song cho nhanh
     for s in sales:
         print(f"\n=== {s} ===")
         dd = day_date.get(s)
@@ -570,10 +576,7 @@ def main_ecom(run, run_day):
         pair = doc_sales.get(norm(s))
         if pair and pair[0] and pair[1]:
             if run:
-                for b, t in ((pair[0], t_l), (pair[1], t_d)):
-                    ss, sid = split_sheet_token(b["sheet"]["token"])
-                    write_table(ss, sid, t, first=False)
-                print("   Đã cập nhật.")
+                jobs.append(lambda p=pair, tt=(t_l, t_d), n=s: _write_pair(p, tt, n))
             else:
                 t_l.preview("Tích lũy tháng (cập nhật):")
                 t_d.preview("Kết quả ngày (cập nhật):")
@@ -593,6 +596,7 @@ def main_ecom(run, run_day):
             else:
                 t_d.preview("Kết quả ngày (mới):")
 
+    run_parallel(jobs)
     for k in doc_sales:
         if k not in {norm(s) for s in sales}:
             print(f"\n[CHÚ Ý] Mục của sale '{k}' không có mục tiêu ECOM tháng này -> không cập nhật.")

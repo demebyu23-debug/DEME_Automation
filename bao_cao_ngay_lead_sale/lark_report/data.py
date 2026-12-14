@@ -34,7 +34,7 @@ def lark_records(url, flt, fields, label):
             if not d.get("has_more"):
                 return items, None
             pt = d["page_token"]
-            time.sleep(0.3)
+            time.sleep(0.1)
 
     # trang nhỏ dần (bảng nhiều cột công thức/tra cứu dễ lỗi 2200 khi trang lớn), rồi bỏ filter / bỏ field_names
     tries = [(100, True, True), (50, True, True), (20, True, True), (10, True, True),

@@ -26,13 +26,13 @@ COLS = {
     "lead":            ("Lead", "Lead", True, 1),
     "ql":              ("QL", "QL", True, 1),
     "don":             ("Đơn hàng", "Đơn hàng", True, 1),
-    "dt (tr)":         ("Doanh thu", "Doanh thu", True, 1e6),
-    "dt du kien (tr)": ("Doanh thu", "Doanh thu (DK)", True, 1e6),   # MT dùng DT mục tiêu, KQ dùng DT dự kiến
+    "dt":              ("Doanh thu", "Doanh thu", True, 1),
+    "dt du kien":      ("Doanh thu", "Doanh thu (DK)", True, 1),   # MT dùng DT mục tiêu, KQ dùng DT dự kiến
     "cr":              ("CR", "CR", False, 1),
     "cr1":             ("CR1", "CR1", False, 1),
     "cr2":             ("CR2", "CR2", False, 1),
-    "vps (k)":         ("VPS", "VPS", False, 1000),
-    "vpl (k)":         ("VPL", "VPL", False, 1000),
+    "vps":             ("VPS", "VPS", False, 1),
+    "vpl":             ("VPL", "VPL", False, 1),
 }
 
 
@@ -72,14 +72,12 @@ def compute(L, rec, frac):
             mt = num(rec.get(norm(f"{prefix}{mt_name} (MT)")))
             tt_key = norm(f"{prefix}{tt_name}" + ("" if tt_name.endswith(")") else " (TT)"))
             kq = num(rec.get(tt_key))
-            sc = lambda v: None if v is None else (round(v / scale, 1) if scale == 1e6 else
-                                                   round(v / scale) if scale == 1000 else
-                                                   (round(v) if additive else round(v, 4)))
+            nd = 4 if h.startswith("cr") else 0        # tỉ lệ: 4 số lẻ (hiện %); còn lại (kể cả DT/VPS/VPL) ghi số đồng đầy đủ
+            sc = lambda v: None if v is None else (round(v, 4) if nd else round(v))
             kq_s, mt_s = sc(kq), sc(mt)
             td = None
             if mt_s is not None:
-                td = mt_s * frac if additive else mt_s
-                td = round(td, 1) if scale == 1e6 else (round(td) if additive or scale == 1000 else td)
+                td = round(mt_s * frac) if additive else mt_s
             pct = (kq_s / td) if (kq_s is not None and td) else None
             label, color = danh_gia(pct)
             for key, val in (("ket qua", kq_s), ("muc tieu", mt_s), ("tien do", td),
@@ -103,6 +101,7 @@ NGAY_COLS = {
         "cr1": ("DU | CR 1", ["CR1 (MT)"], False),
         "cr2": ("DU | CR 2", ["CR2 (MT)"], False),
         "vps": ("DU | VPS", ["VPS (MT)"], False),
+        "vpl": (("DU | Doanh thu", "DU | Lead"), ["VPL (MT)"], False),          # VPL = Doanh thu / Lead
     },
     "dby": {
         "leads": ("DBY | Lead", ["DBY | Lead (MT)"], True),
@@ -113,6 +112,7 @@ NGAY_COLS = {
         "cr1": ("DBY | CR 1", ["DBY | CR1 (MT)"], False),
         "cr2": ("DBY | CR 2", ["DBY | CR2 (MT)"], False),
         "vps": ("DBY | VPS", ["DBY | VPS (MT)"], False),
+        "vpl": (("DBY | Doanh thu", "DBY | Lead"), ["DBY | VPL (MT)"], False),
     },
     "dk": {"doanh thu du kien": ("Tổng Doanh thu dự kiến", ["Doanh thu (MT)", "DBY | Doanh thu (MT)"], True)},
 }
@@ -144,15 +144,21 @@ def compute_ngay(L, rec_day, rec_mt, dim):
         if not spec:
             continue
         kq_field, mt_fields, additive = spec
-        kq = num(rec_day.get(norm(kq_field))) if rec_day else None
+        nd = 4 if L["headers"][c].startswith("cr") else 0
+        if isinstance(kq_field, tuple):                   # chỉ số tính từ 2 trường: tử / mẫu
+            a_ = num(rec_day.get(norm(kq_field[0]))) if rec_day else None
+            b_ = num(rec_day.get(norm(kq_field[1]))) if rec_day else None
+            kq = a_ / b_ if (a_ is not None and b_) else None
+        else:
+            kq = num(rec_day.get(norm(kq_field))) if rec_day else None
         mts = [num(rec_mt.get(norm(f))) for f in mt_fields] if rec_mt else []
         mts = [m for m in mts if m is not None]
         mt = sum(mts) if mts else None
         target = None
         if mt is not None:
-            target = round(mt / dim) if additive else round(mt, 4)
+            target = round(mt / dim) if additive else (round(mt, 4) if nd else round(mt))
         if kq is not None and not additive:
-            kq = round(kq, 4)
+            kq = round(kq, 4) if nd else round(kq)
         pct = (kq / target) if (kq is not None and target) else None
         target_cell = target
         if mt is not None and additive:
@@ -367,7 +373,7 @@ def fill_sale_table(blk, cur, prev_by_name, cur_m, prev_m, fkeys, run):
     """Bảng 2: mỗi sale 3 dòng: T{m} (MT), T{m-1} (TT), Thay đổi.
     Tự nhận sale theo TÊN: sale mới trong Base -> thêm nhóm dòng ở cuối bảng; sale không còn trong tháng -> xóa nhóm dòng."""
     ss, sid = split_sheet_token(blk["sheet"]["token"])
-    g, nrow, ncol = read_grid(ss, sid, "FormattedValue")
+    g, nrow, ncol = read_grid(ss, sid, "FormattedValue", use_cache=True)
     if ensure_donql_col(ss, sid, g, 1, run) and run:
         g, nrow, ncol = read_grid(ss, sid, "FormattedValue")
     C = find_cols(g, [1, 0])
@@ -462,11 +468,14 @@ def fill_sale_table(blk, cur, prev_by_name, cur_m, prev_m, fkeys, run):
     print("   Đã cập nhật bảng mục tiêu từng sale.")
 
 
-def find_target_tables(sheets_all):
-    t1 = t2 = t3 = None
+def find_target_tables(sheets_all, exclude=()):
+    """t1..t3 như cũ; t4 = bảng 'Kết quả ngày' của cả team (bảng NGÀY đầu tiên không thuộc mục cá nhân)."""
+    t1 = t2 = t3 = t4 = None
     for b in sheets_all:
+        if b["block_id"] in exclude:
+            continue
         ss, sid = split_sheet_token(b["sheet"]["token"])
-        g, _, _ = read_grid(ss, sid, "FormattedValue")
+        g = peek(ss, sid, "A1:AD1")                  # chỉ cần dòng 1 để nhận diện bảng
         r1 = [norm(cell_str(x)) for x in g[0]] if g else []
         if r1 and r1[0] == "luong" and not t1:
             t1 = b
@@ -474,9 +483,11 @@ def find_target_tables(sheets_all):
             t2 = b
         elif r1 and r1[0] == "du an" and "chi so" in r1 and not t3:
             t3 = b                                    # bảng "Kết quả Team POS" (Dự án | Chỉ số | Kết quả | Mục tiêu | % Đạt | Đánh giá)
-        if t1 and t2 and t3:
+        elif r1 and r1[0] == "ngay" and not t4:
+            t4 = b                                    # bảng "Kết quả ngày" của cả team
+        if t1 and t2 and t3 and t4:
             break
-    return t1, t2, t3
+    return t1, t2, t3, t4
 
 
 def month_agg(recs):
@@ -502,7 +513,8 @@ def month_agg(recs):
                     cr2 = sum(dq) / sum(qc)
             dv = (lambda a_, b_: a_ / b_ if (a_ is not None and b_) else None)
             d[kind] = {"leads": lead, "ql": ql, "don hang": don, "doanh thu": dt_,
-                       "cr": dv(don, lead), "cr1": dv(ql, lead), "cr2": cr2, "vps": dv(dt_, don)}
+                       "cr": dv(don, lead), "cr1": dv(ql, lead), "cr2": cr2, "vps": dv(dt_, don),
+                       "vpl": dv(dt_, lead)}
         dk = [num(r_.get(norm(("DBY | " if dby else "") + "Doanh thu (DK)"))) for r_ in recs]
         dk = [v for v in dk if v is not None]
         d["DK"] = sum(dk) if dk else None
@@ -510,21 +522,69 @@ def month_agg(recs):
     return out
 
 
+# ---------------- bảng "Kết quả Team POS" (dựng cả bảng từ code, không phụ thuộc nhãn có sẵn) ----------------
+M_ITEMS = [("Leads", "leads"), ("QL", "ql"), ("Đơn hàng", "don hang"), ("CR", "cr"), ("CR1", "cr1"),
+           ("CR2", "cr2"), ("VPS", "vps"), ("VPL", "vpl"), ("Doanh thu", "doanh thu")]
+M_CONG_DON = {"leads", "ql", "don hang", "doanh thu", "dk"}          # cộng dồn: so với tiến độ thời gian; còn lại: so với mục tiêu
+M_HEAD, M_DU, M_DBY, M_TONG, M_INPUT = "#005F7F", "#C9DAF8", "#D9EAD3", "#FCE5CD", "#FFF27F"
+M_RED = "#C00000"
+
+
+def _month_row(t, r, label, kq, mt, key, frac, back):
+    """1 dòng chỉ số: Chỉ số | Kết quả | Mục tiêu | % Đạt | Đánh giá."""
+    cong_don = key in M_CONG_DON
+    dg, pct = danh_gia_month(kq, mt, cong_don, frac)
+    is_pct = key in PCT_KEYS
+    rnd = lambda v: "" if v is None else (round(v, 4) if is_pct else round(v))
+    f = FMT_PCT if is_pct else FMT_NUM
+    t.put(r, 2, label, S(h=0))
+    t.put(r, 3, rnd(kq), S(bold=True, h=2, fmt=f))
+    t.put(r, 4, rnd(mt) if mt else "", S(h=2, fmt=f))
+    if pct is None:
+        t.put(r, 5, "", S(h=2, fmt=FMT_PCT))
+    else:
+        t.put(r, 5, round(pct, 4), S(YELLOW if lech10(pct) else WHITE, GREEN if pct >= 0.95 else M_RED,
+                                      True, h=2, fmt=FMT_PCT))
+        t.dyn.add((r, 5))
+    t.put(r, 6, dg, S(h=2))
+
+
+def build_month_table(agg, today, dim):
+    frac = today.day / dim
+    n = len(M_ITEMS)
+    t = Table(2 + 2 * n + 2, 6, label_w=90)
+    t.widths.update({2: 150, 3: 130, 4: 120, 5: 80, 6: 480})
+    heads = ["Dự án", "Chỉ số", f"Kết quả (thực tế T{today.month})", f"Mục tiêu T{today.month}", "% Đạt",
+             "Đánh giá (tích lũy: so với tiến độ thời gian; duy trì: so với mục tiêu)"]
+    for j, h in enumerate(heads, 1):
+        t.put(1, j, h, S(M_HEAD, WHITE, True))
+    t.put(2, 1, "Thời gian", S(E_YELLOW, bold=True))
+    t.put(2, 2, "Số ngày (nhập)", S(h=0))
+    t.put(2, 3, today.day, S(M_INPUT, h=2, fmt=NUM))
+    t.put(2, 4, dim, S(M_INPUT, h=2, fmt=NUM))
+    t.put(2, 5, round(frac, 4), S(h=2, fmt=PCT))
+    t.put(2, 6, f"Đã qua {frac:.1%} thời gian của tháng, còn {dim - today.day} ngày", S(h=2))
+    r = 3
+    for grp, name, back in (("du", "DU", M_DU), ("dby", "DBY", M_DBY)):
+        for i, (label, key) in enumerate(M_ITEMS):
+            t.put(r + i, 1, name if i == 0 else "", S(back, bold=True))
+            _month_row(t, r + i, label, agg[grp]["TT"][key], agg[grp]["MT"][key], key, frac, back)
+        t.merge(r, 1, r + n - 1, 1)
+        r += n
+    tot = lambda a, b: sum(v for v in (a, b) if v) or None
+    tot_tt = tot(agg["du"]["TT"]["doanh thu"], agg["dby"]["TT"]["doanh thu"])
+    tot_mt = tot(agg["du"]["MT"]["doanh thu"], agg["dby"]["MT"]["doanh thu"])
+    tot_dk = tot(agg["du"]["DK"], agg["dby"]["DK"])
+    t.put(r, 1, "Tổng", S(M_TONG, bold=True))
+    t.put(r + 1, 1, "", S(M_TONG, bold=True))
+    t.merge(r, 1, r + 1, 1)
+    _month_row(t, r, "Doanh thu M", tot_tt, tot_mt, "doanh thu", frac, M_TONG)
+    _month_row(t, r + 1, "Doanh thu dự kiến", tot_dk, tot_mt, "dk", frac, M_TONG)
+    return t
+
+
 def fill_month_table(blk, recs, today, dim, run):
     ss, sid = split_sheet_token(blk["sheet"]["token"])
-    g, nrow, ncol = read_grid(ss, sid, "FormattedValue")
-    hdr = [norm(cell_str(x)) for x in g[0]]
-    try:
-        c_kq = next(i for i, h in enumerate(hdr) if h.startswith("ket qua"))
-        c_mt = next(i for i, h in enumerate(hdr) if h.startswith("muc tieu"))
-        c_pc = next(i for i, h in enumerate(hdr) if h.startswith("%"))
-        c_dg = next(i for i, h in enumerate(hdr) if h.startswith("danh gia"))
-    except StopIteration:
-        print(f"   [BỎ QUA] Bảng Kết quả Team POS: không thấy đủ cột Kết quả / Mục tiêu / % Đạt / Đánh giá ({hdr})")
-        return
-    if not (c_kq < c_mt < c_pc < c_dg and c_dg - c_kq == 3):
-        print("   [BỎ QUA] Bảng Kết quả Team POS: 4 cột Kết quả - Mục tiêu - % Đạt - Đánh giá phải liền nhau.")
-        return
     agg = month_agg(recs)
     # in chi tiết CR2 team để đối chiếu
     print("   Chi tiết CR2 team (DU) = Σ Đơn QL (TT) / Σ QL đã chốt (TT):")
@@ -535,72 +595,11 @@ def fill_month_table(blk, recs, today, dim, run):
         sdq += dq or 0
         sqc += qc or 0
     print(f"      TỔNG: {sdq:g} / {sqc:g} = {sdq / sqc:.2%}" if sqc else "      TỔNG: thiếu QL đã chốt")
-    frac = today.day / dim
-    NAME = {"leads": "leads", "lead": "leads", "ql": "ql", "don hang": "don hang", "cr": "cr", "cr1": "cr1",
-            "cr2": "cr2", "vps": "vps", "doanh thu": "doanh thu"}
-    CONG_DON = {"leads", "ql", "don hang", "doanh thu"}
-    tot_mt = sum(v for v in (agg["du"]["MT"]["doanh thu"], agg["dby"]["MT"]["doanh thu"]) if v) or None
-    tot_tt = sum(v for v in (agg["du"]["TT"]["doanh thu"], agg["dby"]["TT"]["doanh thu"]) if v) or None
-    tot_dk = sum(v for v in (agg["du"]["DK"], agg["dby"]["DK"]) if v) or None
-
-    vr, fm, preview, yl = [], [], [], []
-    grp = ""
-    for i in range(1, len(g)):
-        a_, b_ = norm(cell_str(g[i][0])), norm(cell_str(g[i][1]))
-        if a_:
-            grp = a_
-        kq = mt = None
-        key = None
-        if grp == "thoi gian":
-            if not b_.startswith("so ngay"):
-                continue
-            kq, mt = today.day, dim
-            pct = kq / mt
-            dg = f"Đã qua {pct:.1%} thời gian của tháng, còn {dim - today.day} ngày"
-            line = [kq, mt, round(pct, 4), dg]
-            fmts = {c_kq + 1: "0", c_mt + 1: "0", c_pc + 1: FMT_PCT}
-            pct = None                      # dòng Thời gian không tô vàng
-        else:
-            if grp in ("du", "dby"):
-                if "du kien" in b_:
-                    kq, mt, key = agg[grp]["DK"], agg[grp]["MT"]["doanh thu"], "dk"
-                else:
-                    key = NAME.get(b_)
-                    if not key:
-                        continue
-                    kq, mt = agg[grp]["TT"][key], agg[grp]["MT"][key]
-            elif grp == "tong":
-                if "du kien" in b_:
-                    kq, mt, key = tot_dk, tot_mt, "dk"
-                elif b_.startswith("doanh thu"):
-                    kq, mt, key = tot_tt, tot_mt, "doanh thu"
-                else:
-                    continue
-            else:
-                continue
-            cong_don = key in CONG_DON
-            dg, pct = danh_gia_month(kq, mt, cong_don, frac)
-            is_pct = key in PCT_KEYS
-            rnd = (lambda v: None if v is None else (round(v, 4) if is_pct else round(v)))
-            line = [rnd(kq) if kq is not None else "", rnd(mt) if mt else "",
-                    round(pct, 4) if pct is not None else "", dg]
-            f_ = FMT_PCT if is_pct else FMT_NUM
-            fmts = {c_kq + 1: f_, c_mt + 1: f_, c_pc + 1: FMT_PCT}
-        vr.append({"range": f"{sid}!{col_letter(c_kq + 1)}{i + 1}:{col_letter(c_dg + 1)}{i + 1}", "values": [line]})
-        fm += row_format_items(i + 1, fmts)
-        yl.append((f"{col_letter(c_pc + 1)}{i + 1}:{col_letter(c_pc + 1)}{i + 1}", lech10(pct)))
-        preview.append((grp, b_, line))
-    # tiêu đề cột theo tháng đang chạy
-    hdr_new = [[f"Kết quả (thực tế T{today.month})", f"Mục tiêu T{today.month}"]]
-    vr.append({"range": f"{sid}!{col_letter(c_kq + 1)}1:{col_letter(c_mt + 1)}1", "values": hdr_new})
+    t = build_month_table(agg, today, dim)
     if not run:
-        print("   Bảng Kết quả Team POS:")
-        for grp_, b_, line in preview:
-            print(f"      {grp_:9} | {b_:18} | " + " | ".join(show(x) for x in line))
+        t.preview("Bảng Kết quả Team POS:")
         return
-    call("POST", f"/sheets/v2/spreadsheets/{ss}/values_batch_update", body={"valueRanges": vr})
-    set_format(ss, sid, fm)
-    paint_pct(ss, sid, yl)
+    write_table(ss, sid, t, first=False)          # dựng cả bảng (nhãn, màu, số liệu) nên bảng bị xóa trống vẫn tự dựng lại
     print("   Đã cập nhật bảng Kết quả Team POS.")
 
 
@@ -636,31 +635,31 @@ def find_pos_sections(blocks):
 
 
 # ---------------- 2 bảng riêng của từng sale (cấu trúc cố định trong code) ----------------
-P_HEAD = ["Lead", "QL", "Đơn", "DT (tr)", "DT dự kiến (tr)", "CR", "CR1", "CR2", "VPS (k)", "VPL (k)"]
+P_HEAD = ["Lead", "QL", "Đơn", "DT", "DT dự kiến", "CR", "CR1", "CR2", "VPS", "VPL"]
 
 
-N_HEAD = ["Leads", "QL", "Đơn", "Doanh thu", "CR", "CR1", "CR2", "VPS"]
+N_HEAD = ["Leads", "QL", "Đơn", "Doanh thu", "CR", "CR1", "CR2", "VPS", "VPL"]
 
 # Bảng "Tích lũy tháng": 7 dòng x 21 cột (A + DU 10 cột + DBY 10 cột)
 LAY_LUYKE = dict(kind="luyke", du=2, dby=12, dk=None, dby_end=21, rows=7, cols=21,
                  labels=["", "", "ket qua", "muc tieu", "mt theo tien do", "% dat", "danh gia"],
                  headers=[""] + [norm(h) for h in P_HEAD] * 2)
-# Bảng "Kết quả ngày": 6 dòng x 20 cột (Ngày | Sale | Tổng | DU 8 cột | DBY 8 cột | Dự kiến)
-LAY_NGAY = dict(kind="ngay", du=4, dby=12, dk=20, dby_end=19, rows=6, cols=20,
+# Bảng "Kết quả ngày": 6 dòng x 22 cột (Ngày | Sale | Tổng | DU 9 cột | DBY 9 cột | Dự kiến)
+LAY_NGAY = dict(kind="ngay", du=4, dby=13, dk=22, dby_end=21, rows=6, cols=22,
                 labels=["", "", "", "muc tieu", "% dat", "danh gia"],
                 headers=["ngay", "sale", "doanh thu"] + [norm(h) for h in N_HEAD] * 2 + ["doanh thu du kien"])
 
 
 def _fmt_p(h):
     h = norm(h)
-    return PCT if h.startswith("cr") else ("#,##0.00" if h.startswith("dt") else NUM)
+    return PCT if h.startswith("cr") else NUM
 
 
 def build_pos_luyke(rec, rep, dim):
     """Bảng tích lũy tháng của 1 sale. Dùng lại compute() để lấy Kết quả / Mục tiêu từ Base."""
     L = LAY_LUYKE
     rows, cells, _ = compute(L, rec, rep.day / dim)
-    t = Table(L["rows"], L["cols"], label_w=130, w=72)
+    t = Table(L["rows"], L["cols"], label_w=130, w=95)
     navy, orange = S(NAVY, WHITE, True), S(ORANGE, WHITE, True)
     t.put(1, 1, "", navy)
     for c in range(2, 12):
@@ -684,7 +683,7 @@ def build_pos_luyke(rec, rep, dim):
         f = _fmt_p(h)
         m = ref(c, 4)
         if additive:
-            tien_do = F(f'IF({m}="","",ROUND({m}*{DONE}/{DAYS},{1 if scale == 1e6 else 0}))')
+            tien_do = F(f'IF({m}="","",ROUND({m}*{DONE}/{DAYS},0))')
         else:
             tien_do = F(f'IF({m}="","",{m})')
         p = cells.get((rows["% dat"], c0))
@@ -693,6 +692,7 @@ def build_pos_luyke(rec, rep, dim):
         t.put(5, c, tien_do, S(fmt=f))
         t.put(6, c, F(f'IFERROR(ROUND({ref(c, 3)}/{ref(c, 5)},4),"")'),
               S(YELLOW if lech10(p) else WHITE, fmt="0%"))
+        t.dyn.add((6, c))
         t.put(7, c, "", S())
     return t
 
@@ -701,19 +701,19 @@ def build_pos_ngay(rec, rec_day, date_str, sale, dim):
     """Bảng kết quả ngày của 1 sale (rec_day = dòng Báo cáo ngày, có thể None)."""
     L = LAY_NGAY
     rows, cells = compute_ngay(L, rec_day, rec, dim)
-    t = Table(L["rows"], L["cols"], label_w=90, w=85)
+    t = Table(L["rows"], L["cols"], label_w=90, w=95)
     t.widths[2] = 90
     navy = S(NAVY, WHITE, True)
     t.put(1, 1, "NGÀY", navy)
     t.put(1, 2, "Sale", navy)
     t.put(1, 3, "TỔNG", navy)
-    for c in range(4, 12):
+    for c in range(4, 13):
         t.put(1, c, "DU" if c == 4 else "", S(BLUE, WHITE, True))
-    for c in range(12, 20):
-        t.put(1, c, "DBY" if c == 12 else "", S(ORANGE, WHITE, True))
-    t.put(1, 20, "DỰ KIẾN", S(GREEN, WHITE, True))
-    t.merge(1, 4, 1, 11)
-    t.merge(1, 12, 1, 19)
+    for c in range(13, 22):
+        t.put(1, c, "DBY" if c == 13 else "", S(ORANGE, WHITE, True))
+    t.put(1, 22, "DỰ KIẾN", S(GREEN, WHITE, True))
+    t.merge(1, 4, 1, 12)
+    t.merge(1, 13, 1, 21)
     t.put(2, 1, "Ngày", S(L_BLUE, bold=True))
     t.put(2, 2, sale, S(L_LAV, bold=True))
     t.merge(2, 2, 6, 2)
@@ -721,7 +721,7 @@ def build_pos_ngay(rec, rec_day, date_str, sale, dim):
         t.put(r, 2, "", S(L_LAV))
     heads = ["Doanh thu"] + N_HEAD * 2 + ["Doanh thu dự kiến"]
     for j, h in enumerate(heads, 3):
-        back = L_BLUE if j < 12 else (L_ORANGE if j < 20 else L_GREEN)
+        back = L_BLUE if j < 13 else (L_ORANGE if j < 22 else L_GREEN)
         t.put(2, j, h, S(back, bold=True))
     t.put(3, 1, date_str, S(bold=True))
     t.put(4, 1, "Mục tiêu 1 ngày", S(L_BLUE, bold=True))
@@ -735,6 +735,7 @@ def build_pos_ngay(rec, rec_day, date_str, sale, dim):
         t.put(4, c, cells.get((rows["muc tieu"], c0), ""), S(fore=GREY, italic=True, fmt=f))
         t.put(5, c, F(f'IFERROR(ROUND({ref(c, 3)}/{ref(c, 4)},4),"")'),
               S(YELLOW if lech10(p) else WHITE, fmt=PCT))
+        t.dyn.add((5, c))
         t.put(6, c, "", S())
     return t
 
@@ -770,6 +771,86 @@ def pos_style_blocks(blocks, sections):
     return None, None, None
 
 
+# Bảng "Báo cáo team POS theo ngày" trên Base: mỗi dòng = 1 ngày của cả team (tên cột ở Base -> tên cột bảng ngày từng sale)
+TEAM_DAILY_TABLE = "tblsXIlU85so164X"
+TEAM_DAY_MAP = [("Doanh thu", "Tổng Doanh thu"), ("Doanh thu dự kiến", "Tổng Doanh thu dự kiến")] + [
+    (f"{g} | {a}", f"{g} | {b}") for g in ("DU", "DBY")
+    for a, b in (("LEADs", "Lead"), ("QL", "QL"), ("Đơn hàng", "Đơn hàng"), ("Doanh thu", "Doanh thu"),
+                 ("CR", "CR"), ("CR1", "CR 1"), ("CR2", "CR 2"), ("VPS", "VPS"))]
+
+
+def read_team_daily(month_keys):
+    """{ngày: dòng} của bảng team theo ngày (chỉ các tháng cần)."""
+    url = f"{BASE}/bitable/v1/apps/{BASE_APP_TOKEN}/tables/{TEAM_DAILY_TABLE}/records"
+    conds = ",".join(f'CurrentValue.[Tháng]="{m}"' for m in sorted(month_keys))
+    flt = f"OR({conds})" if len(month_keys) > 1 else conds
+    fields = ["Ngày", "Tháng"] + [a for a, _ in TEAM_DAY_MAP]
+    out = {}
+    for r in lark_records(url, flt, fields, "bảng Báo cáo team POS theo ngày"):
+        d = parse_date(r.get("ngay"))
+        if d:
+            out[d] = r
+    return out
+
+
+def team_row_rec(row):
+    """Đổi dòng bảng team (tên cột ở Base) sang dòng có tên cột như bảng ngày từng sale, để dùng lại compute_ngay.
+    Ô tỉ lệ trống ở Base (vd. ngày DBY không có lead) thì tự tính lại từ số lượng nếu đủ dữ liệu."""
+    out = {}
+    for src, dst in TEAM_DAY_MAP:
+        v = num(row.get(norm(src)))
+        if v is not None:
+            out[norm(dst)] = v
+    dv = lambda a_, b_: a_ / b_ if (a_ is not None and b_) else None
+    for g in ("DU", "DBY"):
+        f = lambda k: out.get(norm(f"{g} | {k}"))
+        for k, v in (("CR", dv(f("Đơn hàng"), f("Lead"))), ("CR 1", dv(f("QL"), f("Lead"))),
+                     ("VPS", dv(f("Doanh thu"), f("Đơn hàng")))):
+            if f(k) is None and v is not None:
+                out[norm(f"{g} | {k}")] = v
+    return out
+
+
+def team_mt_rec(recs):
+    """Mục tiêu cả team (tháng) dưới dạng 1 dòng giả có đủ trường '... (MT)'."""
+    agg, out = month_agg(recs), {}
+    for grp, pre in (("du", ""), ("dby", "DBY | ")):
+        m = agg[grp]["MT"]
+        for name, key in (("Lead", "leads"), ("QL", "ql"), ("Đơn hàng", "don hang"), ("Doanh thu", "doanh thu"),
+                          ("CR", "cr"), ("CR1", "cr1"), ("CR2", "cr2"), ("VPS", "vps"), ("VPL", "vpl")):
+            if m.get(key) is not None:
+                out[norm(f"{pre}{name} (MT)")] = m[key]
+    return out
+
+
+def fill_team_ngay(blk, team_recs, month_keys, today, dim, run):
+    """Bảng 'Kết quả ngày' của cả team: lấy dòng của ngày báo cáo trong bảng team theo ngày trên Base."""
+    try:
+        by_day = read_team_daily(month_keys)
+    except SystemExit:
+        print("   [BỎ QUA] Không đọc được bảng team theo ngày.")
+        return
+    row = by_day.get(today)
+    if row is None:
+        print(f"   [CHÚ Ý] Bảng team theo ngày chưa có dòng ngày {today:%d/%m/%Y} -> bảng ngày team để trống.")
+    rec_day = team_row_rec(row) if row is not None else None
+    ds = f"{today.day}/{today.month}/{today.year}"
+    t = build_pos_ngay(team_mt_rec(team_recs), rec_day, ds, "Team POS", dim)
+    if not run:
+        t.preview("Kết quả ngày team (cập nhật):")
+        return
+    ss, sid = split_sheet_token(blk["sheet"]["token"])
+    write_table(ss, sid, t, first=False)
+    print(f"   Đã cập nhật bảng Kết quả ngày team ({ds}).")
+
+
+def _write_pair(blks, tabs, name):
+    for blk, t in zip(blks, tabs):
+        ss, sid = split_sheet_token(blk["sheet"]["token"])
+        write_table(ss, sid, t, first=False)
+    print(f"   Đã cập nhật {name}.")
+
+
 def main_pos(run, run_day):
     today = run_day - dt.timedelta(days=1)                       # ngày báo cáo = hôm qua
     pm = today.replace(day=1) - dt.timedelta(days=1)
@@ -791,7 +872,8 @@ def main_pos(run, run_day):
     print(f"Base: {len(recs)} sale POS: {', '.join(text(r.get('sales')) for r in recs)}")
 
     daily = {}                                                   # ngày gần nhất (<= hôm qua) của từng sale
-    fields = ["Ngày", "Sale", "Tháng"] + sorted({s[0] for g in NGAY_COLS.values() for s in g.values()})
+    fields = ["Ngày", "Sale", "Tháng"] + sorted({f for g in NGAY_COLS.values() for s in g.values()
+                                                 for f in (s[0] if isinstance(s[0], tuple) else (s[0],))})
     for r in read_base(DAILY_TABLE_ID, fields=fields, months=sorted(month_keys)):
         d = parse_date(r.get("ngay"))
         if text(r.get("thang")) not in month_keys or not d or d > today:
@@ -808,12 +890,13 @@ def main_pos(run, run_day):
     # "Sale đã có trong team" = sale đã có nhóm dòng trong bảng Mục tiêu từng sale (do bạn thêm tay).
     # Sale mới chỉ có 2 bảng riêng; muốn đưa vào bảng team thì bạn thêm nhóm dòng của sale đó vào bảng này.
     print("\n=== 3 bảng chung team ===")
-    t1, t2, t3 = find_target_tables(sheets_all)
+    personal_ids = {b["block_id"] for sh in sections.values() for b in sh}
+    t1, t2, t3, t4 = find_target_tables(sheets_all, personal_ids)
     cur_key, prev_key = f"{today.month}{today.year}", f"{pm.month}{pm.year}"
     team_names = None
     if t2:
         ss_t, sid_t = split_sheet_token(t2["sheet"]["token"])
-        g_t, _, _ = read_grid(ss_t, sid_t, "FormattedValue")
+        g_t, _, _ = read_grid(ss_t, sid_t, "FormattedValue", use_cache=True)
         team_names = {norm(cell_str(row[0])) for row in g_t[2:] if row and cell_str(row[0]).strip()}
     in_team = (lambda r: norm(text(r.get("sales"))) in team_names) if team_names is not None else (lambda r: True)
     team_recs = [r for r in recs if in_team(r)]
@@ -830,12 +913,17 @@ def main_pos(run, run_day):
         fill_sale_table(t2, team_recs, prev_by_name, today.month, pm.month, fkeys, run)
     if t3:
         fill_month_table(t3, team_recs, today, dim, run)
+    if t4:
+        fill_team_ngay(t4, team_recs, month_keys, today, dim, run)
+    else:
+        print("   [CHÚ Ý] Không thấy bảng 'Kết quả ngày' của cả team (bảng NGÀY đầu tiên ngoài mục cá nhân).")
     update_date_headings(doc_id, blocks, today, run)
 
     # ---- từng sale: sale cũ ghi đè dữ liệu, sale mới tự tạo mục ----
     doc_sales = map_doc_sales(sections, set(base_by_name))
     ins = None
     h_blk, lab1, lab2 = pos_style_blocks(blocks, sections)
+    jobs = []                                                    # ghi các bảng sale cũ song song cho nhanh
     for key, rec in base_by_name.items():
         name = text(rec.get("sales"))
         print(f"\n=== {name} ===")
@@ -848,10 +936,7 @@ def main_pos(run, run_day):
 
         if key in doc_sales:
             if run:
-                for blk, t in zip(doc_sales[key][1][:2], (t_l, t_d)):
-                    ss, sid = split_sheet_token(blk["sheet"]["token"])
-                    write_table(ss, sid, t, first=False)
-                print("   Đã cập nhật.")
+                jobs.append(lambda b=doc_sales[key][1][:2], tt=(t_l, t_d), n=name: _write_pair(b, tt, n))
             else:
                 t_l.preview("Tích lũy tháng:")
                 t_d.preview("Kết quả ngày:")
@@ -877,6 +962,7 @@ def main_pos(run, run_day):
         write_table(ss, sid, t_d, first=True)
         print("   Đã tạo mục mới.")
 
+    run_parallel(jobs)
     for k, (title, _) in doc_sales.items():
         if k not in base_by_name:
             print(f"\n[CHÚ Ý] '{title}' không có trong Base tháng này -> không cập nhật.")

@@ -9,6 +9,7 @@ import re
 import sys
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -53,7 +54,7 @@ BASE = os.environ.get("LARK_API_BASE", "https://open.larksuite.com/open-apis")
 BASE_TABLE_ID = "tblXxvrGMedbjYec"      # bảng Mục tiêu Sales (tích lũy tháng)
 DAILY_TABLE_ID = "tblfFneLAotNSxmx"     # bảng Báo cáo ngày (POS)
 
-SLEEP = 0.1                              # nghỉ giữa các lệnh (có retry riêng khi bị giới hạn tốc độ)
+SLEEP = 0.05                             # nghỉ giữa các lệnh (có retry riêng khi bị giới hạn tốc độ)
 RATE_CODES = {99991400, 90217}           # mã lỗi "quá tốc độ" của Lark
 
 # Màu
@@ -67,6 +68,8 @@ FMT_PCT, FMT_NUM = PCT, NUM
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
+REBUILD = False                          # --rebuild: dựng lại cấu trúc (gộp ô, độ rộng, style) của mọi bảng đã có
+WORKERS = 3                              # số luồng ghi các bảng riêng của từng sale (--workers)
 TOKEN = None
 SESSION = requests.Session()
 _cache = {}
@@ -210,7 +213,25 @@ def split_sheet_token(tok):
     return ss, sid
 
 
-def read_grid(ss, sid, render):
+_grids = {}
+
+
+def peek(ss, sid, rng):
+    """Đọc 1 vùng nhỏ (vd. A1:B2) bằng 1 lệnh - nhanh hơn read_grid khi chỉ cần nhận diện bảng."""
+    return call("GET", f"/sheets/v2/spreadsheets/{ss}/values/{sid}!{rng}")["valueRange"].get("values") or []
+
+
+def read_grid(ss, sid, render, use_cache=False):
+    """use_cache=True: dùng lại kết quả đã đọc trong phiên (chỉ dùng khi chắc bảng chưa bị sửa)."""
+    key = (ss, sid, render)
+    if use_cache and key in _grids:
+        return _grids[key]
+    res = _read_grid(ss, sid, render)
+    _grids[key] = res
+    return res
+
+
+def _read_grid(ss, sid, render):
     meta = call("GET", f"/sheets/v3/spreadsheets/{ss}/sheets/{sid}")["sheet"]
     g = meta.get("grid_properties", {})
     rows, cols = g.get("row_count", 1), g.get("column_count", 1)
@@ -282,6 +303,7 @@ class Table:
         self.v = [["" for _ in range(cols)] for _ in range(rows)]
         self.s = [[S() for _ in range(cols)] for _ in range(rows)]
         self.merges = []
+        self.dyn = set()                              # ô có style đổi theo số liệu (tô vàng % đạt): chạy thường chỉ ghi lại style các ô này
         self.widths = {1: label_w}
         self.w = w
 
@@ -364,41 +386,47 @@ def write_styles(ss, groups):
 
 
 def write_table(ss, sid, t, first, remerge=False):
-    # kích thước
+    """Chạy thường: chỉ ghi số liệu + tô màu ô % đạt (3 lệnh/bảng).
+    Dựng đầy đủ (gộp ô, độ rộng, toàn bộ style) khi: bảng mới, --rebuild, hoặc số dòng/cột bảng trong tài liệu khác bảng mới."""
     cur_r, cur_c = sheet_size(ss, sid)
+    rebuild = first or remerge or REBUILD or (cur_r, cur_c) != (t.rows, t.cols)
     ensure_size(ss, sid, t.rows, t.cols, cur=(cur_r, cur_c))
     if cur_r > t.rows:                                   # bớt dòng thừa (bảng mục tiêu từng sale)
         call("DELETE", f"/sheets/v2/spreadsheets/{ss}/dimension_range",
              body={"dimension": {"sheetId": sid, "majorDimension": "ROWS",
                                  "startIndex": t.rows + 1, "endIndex": cur_r}})
     last = f"{col_letter(t.cols)}{t.rows}"
-    if remerge and not first:
+    if rebuild and not first:
         try:
             call("POST", f"/sheets/v2/spreadsheets/{ss}/unmerge_cells", body={"range": f"{sid}!A1:{last}"})
         except RuntimeError:
             pass
     call("PUT", f"/sheets/v2/spreadsheets/{ss}/values",
          body={"valueRange": {"range": f"{sid}!A1:{last}", "values": t.v}})
-    if first or remerge:
+    if rebuild:
         for (r1, c1, r2, c2) in t.merges:
             try:
                 call("POST", f"/sheets/v2/spreadsheets/{ss}/merge_cells",
                      body={"range": f"{sid}!{ref(c1, r1)}:{ref(c2, r2)}", "mergeType": "MERGE_ALL"})
             except RuntimeError as e:
                 print(f"      [CẢNH BÁO] gộp ô {ref(c1, r1)}:{ref(c2, r2)}: {e}")
-    # style: gom ô cùng style theo từng dòng
+    only = None if rebuild else t.dyn                    # chạy thường: chỉ style các ô đổi theo số liệu
     groups = {}
     for r in range(t.rows):
         c = 0
         while c < t.cols:
+            if only is not None and (r + 1, c + 1) not in only:
+                c += 1
+                continue
             st = t.s[r][c]
             c2 = c
-            while c2 + 1 < t.cols and t.s[r][c2 + 1] == st:
+            while c2 + 1 < t.cols and t.s[r][c2 + 1] == st and (only is None or (r + 1, c2 + 2) in only):
                 c2 += 1
             groups.setdefault(st, []).append(f"{sid}!{ref(c + 1, r + 1)}:{ref(c2 + 1, r + 1)}")
             c = c2 + 1
-    write_styles(ss, groups)
-    if first:
+    if groups:
+        write_styles(ss, groups)
+    if rebuild:
         call("PUT", f"/sheets/v2/spreadsheets/{ss}/dimension_range",
              body={"dimension": {"sheetId": sid, "majorDimension": "COLUMNS", "startIndex": 1, "endIndex": t.cols},
                    "dimensionProperties": {"fixedSize": t.w}})
@@ -406,6 +434,20 @@ def write_table(ss, sid, t, first, remerge=False):
             call("PUT", f"/sheets/v2/spreadsheets/{ss}/dimension_range",
                  body={"dimension": {"sheetId": sid, "majorDimension": "COLUMNS", "startIndex": c, "endIndex": c},
                        "dimensionProperties": {"fixedSize": w}})
+
+
+def run_parallel(jobs, workers=None):
+    """Chạy các việc độc lập (ghi bảng của từng sale) song song; workers<=1 thì chạy lần lượt."""
+    workers = WORKERS if workers is None else workers
+    if not jobs:
+        return
+    if workers <= 1 or len(jobs) == 1:
+        for j in jobs:
+            j()
+        return
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for f in [ex.submit(j) for j in jobs]:
+            f.result()
 
 
 # ---------------- tài liệu ----------------
