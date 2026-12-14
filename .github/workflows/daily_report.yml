@@ -1,12 +1,15 @@
 name: Báo cáo ngày lead sales
 
 on:
-  workflow_dispatch:            # chạy tay: Actions -> Daily Lark sales report -> Run workflow
+  # Đang để chạy tay. Muốn tự chạy mỗi ngày 08:00 giờ Việt Nam thì bỏ dấu # 2 dòng dưới (GitHub dùng giờ UTC: 01:00 UTC = 08:00 VN):
+  # schedule:
+  #   - cron: "0 1 * * *"
+  workflow_dispatch:            # chạy tay: Actions -> Báo cáo ngày lead sales -> Run workflow
     inputs:
       phan:
         description: "Chạy phần nào"
         type: choice
-        options: [all, pos, ecom]
+        options: [all, pos, ecom, vanhanh]
         default: all
       date:
         description: "Coi như chạy vào ngày (YYYY-MM-DD, để trống = hôm nay)"
@@ -51,18 +54,39 @@ jobs:
       - name: Cài thư viện
         run: pip install -r requirements.txt
 
+      - name: Cài font tiếng Việt (vẽ ảnh vận hành)
+        working-directory: .
+        run: sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+
       - name: Chạy báo cáo
         env:
           IN_PHAN: ${{ inputs.phan }}
           IN_DATE: ${{ inputs.date }}
           IN_DRY: ${{ inputs.dry_run }}
         run: |
-          args=(--phan "${IN_PHAN:-all}")
-          if [ -n "$IN_DATE" ]; then
-            args+=(--date "$IN_DATE")
+          # all = lần lượt POS -> Ecom -> Vận hành (vận hành chèn ảnh vào các mục POS/Ecom nên chạy sau cùng).
+          # Mỗi phần chạy riêng: 1 phần lỗi thì các phần còn lại vẫn chạy, cuối cùng job báo đỏ.
+          phan="${IN_PHAN:-all}"
+          if [ "$phan" = "all" ]; then phases="pos ecom vanhanh"; else phases="$phan"; fi
+          extra=()
+          if [ -n "$IN_DATE" ]; then extra+=(--date "$IN_DATE"); fi
+          if [ "$IN_DRY" != "true" ]; then extra+=(--run); fi
+          failed=""
+          for p in $phases; do
+            echo "::group::python main.py --phan $p ${extra[*]}"
+            if ! python main.py --phan "$p" "${extra[@]}"; then failed="$failed $p"; fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Phần bị lỗi:$failed"
+            exit 1
           fi
-          if [ "$IN_DRY" != "true" ]; then
-            args+=(--run)
-          fi
-          echo "python main.py ${args[*]}"
-          python main.py "${args[@]}"
+
+      - name: Lưu ảnh vận hành (để xem lại khi cần)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanhanh_img
+          path: bao_cao_ngay_lead_sale/lark_report/vanhanh_img/
+          if-no-files-found: ignore
+          retention-days: 7
