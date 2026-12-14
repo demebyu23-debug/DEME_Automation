@@ -10,11 +10,12 @@ def base_token():
 
 
 def lark_records(url, flt, fields, label):
-    """Đọc bản ghi Bitable, chịu lỗi tạm của Lark (code 2200 Internal Error...): thử nhiều kiểu, mỗi kiểu thử lại có chờ."""
+    """Đọc bản ghi Bitable, chịu lỗi tạm của Lark (code 2200 Internal Error...): thử nhiều kiểu, mỗi kiểu thử lại có chờ.
+    Bảng lớn: đọc trang 500 dòng, in tiến độ mỗi 10 trang. Nếu Lark từ chối filter thì tự đọc lại không filter."""
     tok = base_token()
 
     def fetch(page_size, use_filter, use_fields):
-        items, pt = [], None
+        items, pt, n = [], None, 0
         while True:
             p = {"page_size": page_size}
             if pt:
@@ -24,28 +25,37 @@ def lark_records(url, flt, fields, label):
             if use_fields and fields:
                 p["field_names"] = json.dumps(fields, ensure_ascii=False)
             try:
-                r = requests.get(url, params=p, headers={"Authorization": f"Bearer {tok}"}, timeout=120).json()
+                r = requests.get(url, params=p, headers={"Authorization": f"Bearer {tok}"}, timeout=90).json()
             except (requests.exceptions.RequestException, ValueError) as e:
                 return None, {"code": -1, "msg": type(e).__name__}
             if r.get("code") != 0:
                 return None, r
             d = r["data"]
             items += d.get("items") or []
+            n += 1
+            if n % 10 == 0:
+                print(f"      ... {label}: đã đọc {len(items):,} dòng ({n} trang)", flush=True)
             if not d.get("has_more"):
                 return items, None
             pt = d["page_token"]
             time.sleep(0.1)
 
     # trang nhỏ dần (bảng nhiều cột công thức/tra cứu dễ lỗi 2200 khi trang lớn), rồi bỏ filter / bỏ field_names
-    tries = [(100, True, True), (50, True, True), (20, True, True), (10, True, True),
-             (20, False, True), (10, False, True), (5, False, False)]
-    err = None
+    tries = [(500, True, True), (200, True, True), (100, True, True), (50, True, True), (20, True, True), (10, True, True),
+             (200, False, True), (50, False, True), (10, False, True), (5, False, False)]
+    err, skip_filter = None, False
     for size, uf, ufd in tries:
+        if uf and skip_filter and flt:
+            continue
         for lan in range(2):
             items, err = fetch(size, uf, ufd)
             if items is not None:
                 return [{norm(k): v for k, v in it["fields"].items()} for it in items]
             print(f"   (đọc {label} lỗi code={err.get('code')} msg={err.get('msg')}; trang={size}, filter={uf}, lần {lan + 1}/2)")
+            if uf and flt and "filter" in str(err.get("msg", "")).lower():
+                print("   -> Lark không nhận filter này, đọc lại không filter (chậm hơn nếu bảng lớn)")
+                skip_filter = True
+                break
             time.sleep(4 * (lan + 1))
     print(f"[LỖI] Đọc {label}: code={err.get('code')} msg={err.get('msg')}")
     print("  Lỗi 2200 = Lark bị lỗi nội bộ/quá tải: chờ vài phút chạy lại, và mở thử bảng này trên Lark xem có đang tính lại/đồng bộ không.")

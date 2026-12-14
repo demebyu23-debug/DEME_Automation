@@ -5,6 +5,7 @@
   python main.py --run               # ghi thật cả hai phần
   python main.py --phan pos --run    # chỉ Team POS
   python main.py --phan ecom --run   # chỉ Team Ecom
+  python main.py --phan vanhanh --run  # chỉ báo cáo vận hành từng sale (bảng + ảnh, mục "C. Vận hành")
   python main.py --date 2026-12-09   # coi như chạy vào ngày này (báo cáo đến hôm trước)
 
 Biến môi trường: LARK_APP_ID, LARK_APP_SECRET, LARK_BASE_APP_TOKEN (bắt buộc), LARK_DOC_ID (tùy chọn).
@@ -17,13 +18,14 @@ import traceback
 import core
 import ecom
 import pos
+import vanhanh
 
 
 def main():
     ap = argparse.ArgumentParser(description="Báo cáo hằng ngày lead sale")
     ap.add_argument("--run", action="store_true", help="ghi thật (mặc định chỉ chạy thử)")
     ap.add_argument("--date", help="YYYY-MM-DD, mặc định hôm nay")
-    ap.add_argument("--phan", choices=["all", "pos", "ecom"], default="all", help="chạy phần nào")
+    ap.add_argument("--phan", choices=["all", "pos", "ecom", "vanhanh"], default="all", help="chạy phần nào")
     ap.add_argument("--rebuild", action="store_true",
                     help="dựng lại cấu trúc mọi bảng đã có (gộp ô, độ rộng, style) - chỉ cần khi đổi layout bảng")
     ap.add_argument("--workers", type=int, default=3, help="số luồng ghi bảng từng sale (1 = tuần tự)")
@@ -39,6 +41,8 @@ def main():
         steps.append(("TEAM POS", pos.main_pos))
     if args.phan in ("all", "ecom"):
         steps.append(("TEAM ECOM", ecom.main_ecom))
+    if args.phan in ("all", "vanhanh"):
+        steps.append(("VẬN HÀNH", vanhanh.main_vanhanh))
 
     failed = []
     for name, fn in steps:
