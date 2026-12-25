@@ -882,6 +882,15 @@ def main_pos(run, run_day):
         if k not in daily or d > daily[k][0]:
             daily[k] = (d, r)
 
+    # ---- sale chỉ có trong Báo cáo ngày (chưa có mục tiêu tháng) -> vẫn tạo/cập nhật mục, thiếu thì để trống ----
+    non_pos = {norm(text(r.get("sales"))) for r in all_mt
+               if text(r.get("pos/ecom")).upper() not in ("", "POS")}      # loại sale Ecom
+    for k, (_, r) in daily.items():
+        if k and k not in base_by_name and k not in non_pos:
+            name = text(r.get("sale"))
+            base_by_name[k] = {"sales": name}
+            print(f"[CHÚ Ý] {name}: có trong Báo cáo ngày nhưng chưa có mục tiêu -> phần thiếu để trống.")
+
     # ---- tài liệu (tải 1 lần, dùng chung với Ecom) ----
     doc_id, blocks = cached("doc", load_doc)
     sheets_all, sections = find_pos_sections(blocks)

@@ -361,7 +361,7 @@ def build_luyke(rep, kq, dk, mt, dim=30):
         if k == "cr" or k in MONEY_RATIOS:
             v = rf(k, C, 4, RDEF_MT)
         elif k == "lzcd":
-            v = F(f'IFERROR(ROUND({ref(C["lead"], 4)}*{ref(C["cr3"], 4)},0),"")')
+            v = None if mt.get("lzcd") is None else F(f'IFERROR(ROUND({ref(C["lead"], 4)}*{ref(C["cr3"], 4)},0),"")')
         elif k in ("dt", "dk"):
             v = full(mt.get("dt"))
         elif k == "qlchot":
@@ -562,6 +562,19 @@ def main_ecom(run, run_day):
     if not any(norm(block_text(b)) == "ket qua ca nhan ecom" for b in region):
         print(f"   {act}: tiêu đề 'Kết quả cá nhân Ecom'")
         ins.text(text_block(tplb.get("canhan"), "Kết quả cá nhân Ecom", fallback_type=4))
+
+    # --- sale chỉ có trong bảng Báo cáo Ecom (chưa có mục tiêu) -> chỉ tạo/cập nhật mục cá nhân ---
+    for s in sorted(extra):
+        if norm(s) in {norm(x) for x in sales}:            # chỉ khác hoa/thường, khoảng trắng... -> không tạo trùng
+            print(f"[CHÚ Ý] Tên '{s}' trong bảng Ecom viết khác bảng Mục tiêu -> số liệu dòng này chưa được cộng.")
+            continue
+        lst = by_sale_cur[s]
+        dmax = max(d for d, _ in lst)
+        cum[s] = counts_of([r for _, r in lst])
+        day[s] = counts_of([r for d, r in lst if d == dmax])
+        day_date[s] = dmax
+        mts[s] = mt_of(None)                               # mục tiêu để trống
+        sales.append(s)
 
     # --- Từng sale ---
     jobs = []                                                    # ghi các bảng sale cũ song song cho nhanh
