@@ -2,6 +2,7 @@
 """pos.py - báo cáo Team POS (3 bảng chung team + 2 bảng riêng từng sale)."""
 from core import *
 from data import *
+import time
 
 # Định dạng hiển thị
 PCT_KEYS = ("cr", "cr1", "cr2")          # các chỉ số hiển thị dạng %
@@ -408,11 +409,19 @@ def fill_sale_table(blk, cur, prev_by_name, cur_m, prev_m, fkeys, run):
                                      "startIndex": 3 + 3 * k, "endIndex": 5 + 3 * k}})
         left = groups_now - len(gone)
         if new_recs:
-            start = 2 + 3 * left
-            call("POST", f"/sheets/v2/spreadsheets/{ss}/insert_dimension_range",
-                 body={"dimension": {"sheetId": sid, "majorDimension": "ROWS",
-                                     "startIndex": start, "endIndex": start + 3 * len(new_recs)},
-                       "inheritStyle": "BEFORE"})
+            start, them = 2 + 3 * left, 3 * len(new_recs)
+            # Lark chỉ cho chèn khi endIndex <= số dòng của sheet -> thiếu dòng thì nối thêm ở cuối trước
+            so_dong = call("GET", f"/sheets/v3/spreadsheets/{ss}/sheets/{sid}")["sheet"]["grid_properties"]["row_count"]
+            if so_dong < start + them:
+                call("POST", f"/sheets/v2/spreadsheets/{ss}/dimension_range",
+                     body={"dimension": {"sheetId": sid, "majorDimension": "ROWS",
+                                         "length": start + them - so_dong}})
+            # chỉ chèn khi bên dưới còn nội dung (để không ghi đè); nếu trống thì ghi thẳng vào dòng trống
+            if any(cell_str(x).strip() for row in g[2 + 3 * groups_now:] for x in row if x is not None):
+                call("POST", f"/sheets/v2/spreadsheets/{ss}/insert_dimension_range",
+                     body={"dimension": {"sheetId": sid, "majorDimension": "ROWS",
+                                         "startIndex": start, "endIndex": start + them},
+                           "inheritStyle": "BEFORE"})
             for k in range(left, left + len(new_recs)):
                 r = 3 + 3 * k
                 try:
@@ -847,8 +856,55 @@ def fill_team_ngay(blk, team_recs, month_keys, today, dim, run):
 def _write_pair(blks, tabs, name):
     for blk, t in zip(blks, tabs):
         ss, sid = split_sheet_token(blk["sheet"]["token"])
-        write_table(ss, sid, t, first=False)
+        for lan in range(1, 6):
+            try:
+                write_table(ss, sid, t, first=False)
+                break
+            except RuntimeError as e:
+                if "giới hạn tốc độ" not in str(e) or lan == 5:
+                    raise
+                print(f"   [CHỜ] Lark giới hạn tốc độ, thử lại {name} sau {15 * lan}s...")
+                time.sleep(15 * lan)
+        time.sleep(1)                                   # giãn nhịp giữa 2 bảng để không bị chặn
     print(f"   Đã cập nhật {name}.")
+
+
+# Sale không có mục tiêu DBY: các số DU thực tế trong Base đang GỘP cả DBY -> trừ DBY ra khỏi DU.
+# DBY thực tế giữ nguyên, nên Tổng = DU + DBY đúng bằng số trong Base (không cộng 2 lần, không mất DBY).
+DBY_MT_FIELDS = ("DBY | Lead (MT)", "DBY | QL (MT)", "DBY | Đơn hàng (MT)", "DBY | Doanh thu (MT)")
+
+
+def split_dby_from_du(rec):
+    """Xét theo từng sale, từng tháng. Có mục tiêu DBY thì DU đã tách sẵn -> giữ nguyên."""
+    if any(num(rec.get(norm(f))) for f in DBY_MT_FIELDS):
+        return rec
+    out = dict(rec)
+
+    def tru(field, total, part):
+        if total is None or part is None:
+            return
+        con_lai = total - part
+        if con_lai < 0:
+            print(f"[CHÚ Ý] {text(rec.get('sales'))} {text(rec.get('thang'))}: '{field}' DBY ({part:g}) lớn hơn DU ({total:g}), kiểm tra lại Base.")
+        out[norm(field)] = con_lai
+
+    for key in COUNT_KEYS:                                    # Lead, QL, Đơn QL, Đơn hàng, Doanh thu
+        tru(f"{MNAME[key]} (TT)", metric(rec, key, "TT"), metric(rec, key, "TT", True))
+    tru("QL đã chốt (TT)", ql_chot_tt(rec), ql_chot_tt(rec, True))
+    tru("Doanh thu (DK)", num(rec.get(norm("Doanh thu (DK)"))), num(rec.get(norm("DBY | Doanh thu (DK)"))))
+
+    # tính lại tỉ lệ DU theo số đã tách
+    v = lambda f: num(out.get(norm(f)))
+    qlc = "QL đã chốt (TT)" if v("QL đã chốt (TT)") is not None else "QL (TT)"
+    for ten, tu, mau in (("CR", "Đơn hàng (TT)", "Lead (TT)"), ("CR1", "QL (TT)", "Lead (TT)"),
+                         ("CR2", "Đơn QL (TT)", qlc), ("VPS", "Doanh thu (TT)", "Đơn hàng (TT)"),
+                         ("VPL", "Doanh thu (TT)", "Lead (TT)")):
+        a_, b_ = v(tu), v(mau)
+        if a_ is not None and b_:
+            out[norm(f"{ten} (TT)")] = a_ / b_
+        else:
+            out.pop(norm(f"{ten} (TT)"), None)
+    return out
 
 
 def main_pos(run, run_day):
@@ -862,7 +918,7 @@ def main_pos(run, run_day):
     set_token()
 
     # ---- dữ liệu ----
-    all_mt = load_mt(month_keys | prev_keys)
+    all_mt = [split_dby_from_du(r) for r in load_mt(month_keys | prev_keys)]
     is_pos = lambda r: text(r.get("pos/ecom")).upper() == "POS"
     recs = [r for r in all_mt if text(r.get("thang")) in month_keys and is_pos(r)]
     prev_recs = [r for r in all_mt if text(r.get("thang")) in prev_keys and is_pos(r)]
@@ -895,24 +951,14 @@ def main_pos(run, run_day):
     doc_id, blocks = cached("doc", load_doc)
     sheets_all, sections = find_pos_sections(blocks)
 
-    # ---- 3 bảng chung team: cập nhật hằng ngày, NHƯNG sale mới không được đưa vào ----
-    # "Sale đã có trong team" = sale đã có nhóm dòng trong bảng Mục tiêu từng sale (do bạn thêm tay).
-    # Sale mới chỉ có 2 bảng riêng; muốn đưa vào bảng team thì bạn thêm nhóm dòng của sale đó vào bảng này.
+    # ---- 3 bảng chung team ----
+    # Danh sách team lấy theo Base: mọi sale có dòng POS trong tháng đều được cộng, kể cả chưa có mục tiêu.
     print("\n=== 3 bảng chung team ===")
     personal_ids = {b["block_id"] for sh in sections.values() for b in sh}
     t1, t2, t3, t4 = find_target_tables(sheets_all, personal_ids)
     cur_key, prev_key = f"{today.month}{today.year}", f"{pm.month}{pm.year}"
-    team_names = None
-    if t2:
-        ss_t, sid_t = split_sheet_token(t2["sheet"]["token"])
-        g_t, _, _ = read_grid(ss_t, sid_t, "FormattedValue", use_cache=True)
-        team_names = {norm(cell_str(row[0])) for row in g_t[2:] if row and cell_str(row[0]).strip()}
-    in_team = (lambda r: norm(text(r.get("sales"))) in team_names) if team_names is not None else (lambda r: True)
-    team_recs = [r for r in recs if in_team(r)]
-    team_prev = [r for r in prev_recs if in_team(r)]
-    skipped = [text(r.get("sales")) for r in recs if not in_team(r)]
-    if skipped:
-        print(f"   Sale chưa có trong bảng team -> không đưa vào 3 bảng chung: {', '.join(skipped)}")
+    team_recs, team_prev = recs, prev_recs
+    print(f"   Tính vào team: {len(team_recs)} sale tháng này, {len(team_prev)} sale tháng trước.")
     if t1:
         fill_team_table(t1, team_recs, team_prev, cur_key, prev_key, run)
     if t2:
@@ -932,7 +978,7 @@ def main_pos(run, run_day):
     doc_sales = map_doc_sales(sections, set(base_by_name))
     ins = None
     h_blk, lab1, lab2 = pos_style_blocks(blocks, sections)
-    jobs = []                                                    # ghi các bảng sale cũ song song cho nhanh
+    jobs = []                                                    # các bảng sale cũ: ghi lần lượt, tránh bị Lark chặn
     for key, rec in base_by_name.items():
         name = text(rec.get("sales"))
         print(f"\n=== {name} ===")
@@ -971,7 +1017,8 @@ def main_pos(run, run_day):
         write_table(ss, sid, t_d, first=True)
         print("   Đã tạo mục mới.")
 
-    run_parallel(jobs)
+    for job in jobs:
+        job()
     for k, (title, _) in doc_sales.items():
         if k not in base_by_name:
             print(f"\n[CHÚ Ý] '{title}' không có trong Base tháng này -> không cập nhật.")
