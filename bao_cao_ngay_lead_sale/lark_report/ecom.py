@@ -2,6 +2,7 @@
 """ecom.py - báo cáo Team Ecom (bảng chung + từng sale; sale mới tự tạo mục)."""
 from core import *
 from data import *
+import time
 
 # ===== CẤU HÌNH =====
 ECOM_TABLE_ID = "tbldX6Q43K3SB32D"        # bảng Báo cáo Uniform - Ecom
@@ -446,10 +447,43 @@ def find_pos_template_blocks(blocks):
     return want
 
 
+def write_safe(ss, sid, t, first, name):
+    """write_table + chờ rồi thử lại khi bị Lark giới hạn tốc độ."""
+    for lan in range(1, 6):
+        try:
+            write_table(ss, sid, t, first=first)
+            break
+        except RuntimeError as e:
+            if "giới hạn tốc độ" not in str(e) or lan == 5:
+                raise
+            print(f"   [CHỜ] Lark giới hạn tốc độ, thử lại {name} sau {15 * lan}s...")
+            time.sleep(15 * lan)
+    time.sleep(1)                                        # giãn nhịp giữa 2 bảng
+
+
+def ensure_rows(ss, sid, need):
+    """Bảng có sẵn thiếu dòng (thêm sale mới) -> nối thêm ở cuối trước khi ghi."""
+    have = call("GET", f"/sheets/v3/spreadsheets/{ss}/sheets/{sid}")["sheet"]["grid_properties"]["row_count"]
+    if have < need:
+        call("POST", f"/sheets/v2/spreadsheets/{ss}/dimension_range",
+             body={"dimension": {"sheetId": sid, "majorDimension": "ROWS", "length": need - have}})
+
+
+def merge_sale_names(ss, sid, n_sales):
+    """Gộp ô tên sale (cột A, 3 dòng/sale) ở bảng mục tiêu từng sale, cho cả các dòng mới thêm."""
+    for n in range(n_sales):
+        r = 3 + 3 * n
+        try:
+            call("POST", f"/sheets/v2/spreadsheets/{ss}/merge_cells",
+                 body={"range": f"{sid}!A{r}:A{r + 2}", "mergeType": "MERGE_ALL"})
+        except RuntimeError:
+            pass                                         # đã gộp sẵn
+
+
 def _write_pair(pair, tabs, name):
     for b, t in zip(pair, tabs):
         ss, sid = split_sheet_token(b["sheet"]["token"])
-        write_table(ss, sid, t, first=False)
+        write_safe(ss, sid, t, False, name)
     print(f"   Đã cập nhật {name}.")
 
 
@@ -473,6 +507,10 @@ def main_ecom(run, run_day):
     sales = [text(r.get("sales")) for r in cur_recs]
     mts = {text(r.get("sales")): mt_of(r) for r in cur_recs}
     print(f"Sale Ecom tháng {rep.month}: {', '.join(sales)}")
+
+    # sale Ecom của tháng trước theo Base (gồm cả người đã nghỉ) để tổng tháng trước không bị hụt
+    prev_sales = [text(r.get("sales")) for r in all_mt
+                  if text(r.get("thang")) in prev_keys and is_ecom(r)] or sales
 
     # --- Báo cáo Ecom ---
     rows = read_ecom(sorted(cur_keys | prev_keys))
@@ -509,8 +547,9 @@ def main_ecom(run, run_day):
         mt_team[k] = ratios(mt_team, mt=True)[k]
     kq_team = {k: sum(cum[s][k] for s in sales) for k in E_COUNT_KEYS}
     kq_team["dk"] = sum_mt(mts.values(), "dk")
-    prev_team = {k: sum(prev[s][k] for s in sales if prev[s]) for k in E_COUNT_KEYS}
-    n_prev = sum(1 for s in sales if prev[s])
+    prev_all = [counts_of([r for _, r in by_sale_prev.get(s, [])]) for s in prev_sales]
+    prev_team = {k: sum(c[k] for c in prev_all) for k in E_COUNT_KEYS}
+    n_prev = len(prev_sales)
 
     # --- Tài liệu ---
     doc_id, blocks = cached("doc", load_doc)
@@ -544,7 +583,10 @@ def main_ecom(run, run_day):
         if key in found:
             ss, sid = split_sheet_token(found[key]["sheet"]["token"])
             if run:
-                write_table(ss, sid, t, first=False)
+                ensure_rows(ss, sid, t.rows)
+                write_safe(ss, sid, t, False, name)
+                if key == "t2":
+                    merge_sale_names(ss, sid, len(sales))
                 print(f"   Đã cập nhật: {name}")
             else:
                 t.preview(f"{name} (cập nhật):")
@@ -554,7 +596,7 @@ def main_ecom(run, run_day):
                 ins.text(text_block(tplb.get(head[0]), head[1]))
             ss, sid = ins.sheet(t.rows, t.cols)
             if run:
-                write_table(ss, sid, t, first=True)
+                write_safe(ss, sid, t, True, name)
             else:
                 t.preview(f"{name} (mới):")
 
@@ -577,7 +619,7 @@ def main_ecom(run, run_day):
         sales.append(s)
 
     # --- Từng sale ---
-    jobs = []                                                    # ghi các bảng sale cũ song song cho nhanh
+    jobs = []                                                    # các bảng sale cũ: ghi lần lượt, tránh bị Lark chặn
     for s in sales:
         print(f"\n=== {s} ===")
         dd = day_date.get(s)
@@ -599,17 +641,18 @@ def main_ecom(run, run_day):
             ins.text(text_block(tplb.get("luyke"), "Tích lũy tháng"))
             ss, sid = ins.sheet(t_l.rows, t_l.cols)
             if run:
-                write_table(ss, sid, t_l, first=True)
+                write_safe(ss, sid, t_l, True, s)
             else:
                 t_l.preview("Tích lũy tháng (mới):")
             ins.text(text_block(tplb.get("kqngay"), "Kết quả ngày"))
             ss, sid = ins.sheet(t_d.rows, t_d.cols)
             if run:
-                write_table(ss, sid, t_d, first=True)
+                write_safe(ss, sid, t_d, True, s)
             else:
                 t_d.preview("Kết quả ngày (mới):")
 
-    run_parallel(jobs)
+    for job in jobs:
+        job()
     for k in doc_sales:
         if k not in {norm(s) for s in sales}:
             print(f"\n[CHÚ Ý] Mục của sale '{k}' không có mục tiêu ECOM tháng này -> không cập nhật.")
