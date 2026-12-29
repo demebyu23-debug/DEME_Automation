@@ -16,7 +16,7 @@ for _s in (sys.stdout, sys.stderr):      # để in được tiếng Việt trê
     if hasattr(_s, "reconfigure"): _s.reconfigure(encoding="utf-8", errors="replace")
 load_dotenv()
 
-PHIEN_BAN = "2026-12-29.1"
+PHIEN_BAN = "2026-12-29.2"
 
 
 class _InKemFile:
@@ -57,6 +57,7 @@ COL_KIEM_TRA = "Cần kiểm tra"      # cột Văn bản trong bảng đơn; ch
 CHO_NHAP_XONG_MS = 3 * 60 * 1000   # hồ sơ vừa sửa trong 3 phút: chờ sale nhập xong mới lấy (POS tự lưu từng ô)
 SO_NGAY_TIM_LAI = 30               # khách vừa đổi MST: tìm lại cả các đơn tạo trong 30 ngày của khách đó
 DOI_MST_GAN_DAY_MS = 30 * 60 * 1000
+SO_NGAY_XET_LAI = 3                # MST đổi trong 3 ngày qua mà đơn cũ trên bảng chưa đổi theo (VD lúc đó code không chạy) -> xét lại
 MOT_NGAY_MS = 24 * 3600 * 1000
 COL_MA_KHACH = "Mã khách"          # có cột này trong bảng đơn thì code tự điền, không có thì bỏ qua
 DAU, CUOI = "⚠ ", ". Kiểm tra xong thì gõ ok vào ô này"   # chữ khác (vd "ok") trong cột Cần kiểm tra = người đã xác nhận
@@ -1059,7 +1060,6 @@ def main():
 
     print(f"\n--- BƯỚC 1: TẢI ĐƠN PANCAKE (Cập nhật trong {UPDATED_WITHIN_DAYS} ngày qua) ---")
 
-    all_valid_orders = []
     don_pos = tai_don_pancake(start_ts, end_ts)
 
     # Đọc bảng Thông tin công ty SAU khi tải đơn. Khách vừa đổi MST -> tìm thêm đơn cũ của khách
@@ -1077,89 +1077,93 @@ def main():
         if vua_doi: print(f"   thêm {len(id_tim_them)} đơn cũ nằm ngoài lần quét")
 
     id_doanh_thu_thap = set()
-    for order in don_pos:
-        # LỌC THẺ: chỉ lấy đơn có "VAT cá nhân" hoặc "VAT công ty"
-        tags = order.get("tags") or []
-        tag_names = {normalize_tag(t.get("name")) for t in tags if isinstance(t, dict)}
-        has_vat = bool(tag_names & VAT_TAGS)
-        has_khac_phuc = TAG_KHAC_PHUC in tag_names
+    def doc_don(ds):
+        ra = []
+        for order in ds:
+            # LỌC THẺ: chỉ lấy đơn có "VAT cá nhân" hoặc "VAT công ty"
+            tags = order.get("tags") or []
+            tag_names = {normalize_tag(t.get("name")) for t in tags if isinstance(t, dict)}
+            has_vat = bool(tag_names & VAT_TAGS)
+            has_khac_phuc = TAG_KHAC_PHUC in tag_names
 
-        if not has_vat: continue
+            if not has_vat: continue
 
-        # CHỈ "VAT cá nhân" (không có "VAT công ty") -> không xuất thông tin công ty
-        chi_ca_nhan = (TAG_VAT_CA_NHAN in tag_names) and (TAG_VAT_CONG_TY not in tag_names)
+            # CHỈ "VAT cá nhân" (không có "VAT công ty") -> không xuất thông tin công ty
+            chi_ca_nhan = (TAG_VAT_CA_NHAN in tag_names) and (TAG_VAT_CONG_TY not in tag_names)
 
-        system_id = str(order.get("system_id") or "").strip()
-        if not system_id: continue
+            system_id = str(order.get("system_id") or "").strip()
+            if not system_id: continue
 
-        items = order.get("items") or []
-        total_qty = sum(int(it.get("quantity") or 0) for it in items)
-        if DUNG_HANG_HOA and doc_so(order.get("total_price")) < DOANH_THU_TOI_THIEU: id_doanh_thu_thap.add(system_id)
-        if total_qty <= 0: continue
+            items = order.get("items") or []
+            total_qty = sum(int(it.get("quantity") or 0) for it in items)
+            if DUNG_HANG_HOA and doc_so(order.get("total_price")) < DOANH_THU_TOI_THIEU: id_doanh_thu_thap.add(system_id)
+            if total_qty <= 0: continue
 
-        customer = order.get("customer") or {}
-        shipping = order.get("shipping_address") or {}
-        company = customer.get("company_info") or {}
+            customer = order.get("customer") or {}
+            shipping = order.get("shipping_address") or {}
+            company = customer.get("company_info") or {}
 
-        phones = customer.get("phone_numbers") or []
-        cust_phone = phones[0] if phones else ""
-        ship_phone = shipping.get("phone_number") or ""
-        comp_phone = company.get("company_phone") if company else ""
+            phones = customer.get("phone_numbers") or []
+            cust_phone = phones[0] if phones else ""
+            ship_phone = shipping.get("phone_number") or ""
+            comp_phone = company.get("company_phone") if company else ""
 
-        customer_phone = str(ship_phone).strip() if str(ship_phone).strip() else str(cust_phone).strip()
-        company_phone = "" if chi_ca_nhan else str(comp_phone or "").strip()
+            customer_phone = str(ship_phone).strip() if str(ship_phone).strip() else str(cust_phone).strip()
+            company_phone = "" if chi_ca_nhan else str(comp_phone or "").strip()
 
-        if not customer_phone and not company_phone: continue
+            if not customer_phone and not company_phone: continue
 
-        cust_emails = customer.get("emails") or []
-        order_email = order.get("bill_email") or (cust_emails[0] if cust_emails else "")
+            cust_emails = customer.get("emails") or []
+            order_email = order.get("bill_email") or (cust_emails[0] if cust_emails else "")
 
-        desired_fields = {
-            "Tên người mua": shipping.get("full_name") or customer.get("name") or "",
-            "CCCD": customer.get("identity_code") or "",
-        }
+            desired_fields = {
+                "Tên người mua": shipping.get("full_name") or customer.get("name") or "",
+                "CCCD": customer.get("identity_code") or "",
+            }
 
-        # Đơn chỉ "VAT cá nhân": bỏ qua company_info của POS dù khách có lưu thông tin công ty
-        pos_has_company = bool(company and company.get("company_name")) and not chi_ca_nhan
-        # Dùng khi chưa có công ty chắc chắn cho đơn: để trống MST / Tên đơn vị, lấy thông tin giao hàng
-        khong_cong_ty = {"MST": "", "Tên đơn vị": "", "Địa chỉ": shipping.get("full_address") or "",
-                         "SĐT": customer_phone or company_phone, "Email nhận hóa đơn": order_email or ""}
-        ghi_chu = " ".join(str(order.get(k) or "") for k in ("note", "note_print"))
-        tim_mst = re.search(r"(?:MST|mã số thuế)\s*[:：]?\s*(\d(?:[ .]?\d){9,12}(?:-\d{3})?)(?!\d)", ghi_chu, re.I)
+            # Đơn chỉ "VAT cá nhân": bỏ qua company_info của POS dù khách có lưu thông tin công ty
+            pos_has_company = bool(company and company.get("company_name")) and not chi_ca_nhan
+            # Dùng khi chưa có công ty chắc chắn cho đơn: để trống MST / Tên đơn vị, lấy thông tin giao hàng
+            khong_cong_ty = {"MST": "", "Tên đơn vị": "", "Địa chỉ": shipping.get("full_address") or "",
+                             "SĐT": customer_phone or company_phone, "Email nhận hóa đơn": order_email or ""}
+            ghi_chu = " ".join(str(order.get(k) or "") for k in ("note", "note_print"))
+            tim_mst = re.search(r"(?:MST|mã số thuế)\s*[:：]?\s*(\d(?:[ .]?\d){9,12}(?:-\d{3})?)(?!\d)", ghi_chu, re.I)
 
-        if pos_has_company:
-            desired_fields["MST"] = chuan_mst(company.get("company_tax_id"))
-            desired_fields["Tên đơn vị"] = company.get("company_name") or ""
-            desired_fields["Địa chỉ"] = company.get("company_address") or ""
-            desired_fields["SĐT"] = company_phone if company_phone else customer_phone
-            desired_fields["Email nhận hóa đơn"] = company.get("company_email") or order_email or ""
-        else:
-            desired_fields["Địa chỉ"] = shipping.get("full_address") or ""
-            desired_fields["SĐT"] = customer_phone if customer_phone else company_phone
-            desired_fields["MST"] = ""
-            desired_fields["Tên đơn vị"] = ""
-            desired_fields["Email nhận hóa đơn"] = order_email or ""
+            if pos_has_company:
+                desired_fields["MST"] = chuan_mst(company.get("company_tax_id"))
+                desired_fields["Tên đơn vị"] = company.get("company_name") or ""
+                desired_fields["Địa chỉ"] = company.get("company_address") or ""
+                desired_fields["SĐT"] = company_phone if company_phone else customer_phone
+                desired_fields["Email nhận hóa đơn"] = company.get("company_email") or order_email or ""
+            else:
+                desired_fields["Địa chỉ"] = shipping.get("full_address") or ""
+                desired_fields["SĐT"] = customer_phone if customer_phone else company_phone
+                desired_fields["MST"] = ""
+                desired_fields["Tên đơn vị"] = ""
+                desired_fields["Email nhận hóa đơn"] = order_email or ""
 
-        for f in (desired_fields, khong_cong_ty):
-            for c, v in f.items():
-                if str(v).strip().lower() in CHU_RAC: f[c] = ""
+            for f in (desired_fields, khong_cong_ty):
+                for c, v in f.items():
+                    if str(v).strip().lower() in CHU_RAC: f[c] = ""
 
-        all_valid_orders.append({
-            "system_id": system_id,
-            "fields": desired_fields,
-            "has_khac_phuc": has_khac_phuc,
-            "has_company": pos_has_company,
-            "chi_ca_nhan": chi_ca_nhan,
-            "khong_cong_ty": khong_cong_ty,
-            "ma_khach": [str(m) for m in (customer.get("id"), customer.get("customer_id"), order.get("customer_id")) if m],
-            "tao": doc_gio_pos(order.get("inserted_at")),
-            "gan_the": gio_gan_the(order),
-            "sdt_khach": {so_dt(p) for p in phones if p}, "sdt_don": customer_phone, "sdt_ct": so_dt(comp_phone),
-            "mat_hang": ma_mat_hang(order),
-            "da_huy": str(order.get("status")) in ("6", "7"),
-            "mst_ghi_chu": re.sub(r"[ .]", "", tim_mst.group(1)) if tim_mst else ""
-        })
+            ra.append({
+                "system_id": system_id,
+                "fields": desired_fields,
+                "has_khac_phuc": has_khac_phuc,
+                "has_company": pos_has_company,
+                "chi_ca_nhan": chi_ca_nhan,
+                "khong_cong_ty": khong_cong_ty,
+                "ma_khach": [str(m) for m in (customer.get("id"), customer.get("customer_id"), order.get("customer_id")) if m],
+                "tao": doc_gio_pos(order.get("inserted_at")),
+                "gan_the": gio_gan_the(order),
+                "sdt_khach": {so_dt(p) for p in phones if p}, "sdt_don": customer_phone, "sdt_ct": so_dt(comp_phone),
+                "mat_hang": ma_mat_hang(order),
+                "da_huy": str(order.get("status")) in ("6", "7"),
+                "mst_ghi_chu": re.sub(r"[ .]", "", tim_mst.group(1)) if tim_mst else ""
+            })
+        return ra
 
+    all_valid_orders = doc_don(don_pos)
     all_valid_orders.reverse()
     pancake_data_map = {item["system_id"]: item for item in all_valid_orders}
     system_ids_to_fetch = list(pancake_data_map.keys())
@@ -1209,7 +1213,24 @@ def main():
         da_khoa = {r["main_id"] for r in lark_roots
                    if extract_text(r["fields"].get("Trạng thái")) in TRANG_THAI_KHOA}
         if doc_duoc_bang:
-            gan_ho_so_vao_don(all_valid_orders, ho_so, start_ts * 1000, du_don, da_khoa)
+            # Khách nhập MST mới mà đơn cũ trên bảng vẫn là MST khác -> xem hết đơn của khách rồi mới quyết định
+            xet_lai = set()
+            for o in all_valid_orders:
+                ma = next((m for m in o["ma_khach"] if m in ho_so), None)
+                if o["chi_ca_nhan"] or o["da_huy"] or not ma or ma in du_don or not o["tao"] or o["tao"] >= start_ts * 1000: continue
+                f = (sys_id_to_root.get(o["system_id"]) or {}).get("fields") or {}
+                cb = extract_text(f.get(COL_KIEM_TRA))
+                if cb and not cb.startswith(DAU): continue                      # đã gõ ok
+                moi = [h for h in ho_so[ma] if h["mst"] and h["tao"] >= o["tao"]]
+                if moi and now_ms - max(h["sua"] for h in moi) < SO_NGAY_XET_LAI * MOT_NGAY_MS \
+                        and not any(trung_mst(h["mst"], extract_text(f.get("MST"))) for h in moi): xet_lai.add(ma)
+            them = []
+            if xet_lai:
+                ds, du2 = tim_don_cu(sorted(xet_lai), end_ts)
+                da_co = {o["system_id"] for o in all_valid_orders}
+                them = doc_don({str(o.get("system_id")): o for o in ds if str(o.get("system_id")) not in da_co}.values())
+                du_don = set(du_don) | set(du2)
+            gan_ho_so_vao_don(all_valid_orders + them, ho_so, start_ts * 1000, du_don, da_khoa)   # them: chỉ để biết thứ tự đơn, không ghi
             don_ct = [o for o in all_valid_orders if not o["chi_ca_nhan"]]
             print(f"-> Bảng công ty: {sum(map(len, ho_so.values()))} hồ sơ của {len(ho_so)} khách. "
                   f"{sum(1 for o in don_ct if o.get('ho_so'))}/{len(don_ct)} đơn công ty khớp mã khách.")

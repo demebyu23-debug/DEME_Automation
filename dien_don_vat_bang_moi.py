@@ -9,7 +9,7 @@ import sys
 import time
 import dien_don_xuat_vat_tu_dong as D
 
-CAN_BAN = "2026-12-29.1"
+CAN_BAN = "2026-12-29.2"
 if getattr(D, "PHIEN_BAN", "") < CAN_BAN:
     raise SystemExit("STOP: file dien_don_xuat_vat_tu_dong.py trong thu muc nay la BAN CU. Chep de ban moi roi chay lai. Chua ghi gi.")
 
