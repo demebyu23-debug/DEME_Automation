@@ -16,7 +16,7 @@ for _s in (sys.stdout, sys.stderr):      # để in được tiếng Việt trê
     if hasattr(_s, "reconfigure"): _s.reconfigure(encoding="utf-8", errors="replace")
 load_dotenv()
 
-PHIEN_BAN = "2026-12-29.2"
+PHIEN_BAN = "2026-12-29.3"
 
 
 class _InKemFile:
@@ -59,6 +59,9 @@ SO_NGAY_TIM_LAI = 30               # khách vừa đổi MST: tìm lại cả c�
 DOI_MST_GAN_DAY_MS = 30 * 60 * 1000
 SO_NGAY_XET_LAI = 3                # MST đổi trong 3 ngày qua mà đơn cũ trên bảng chưa đổi theo (VD lúc đó code không chạy) -> xét lại
 MOT_NGAY_MS = 24 * 3600 * 1000
+# Đơn đã lâu không cập nhật thì nằm ngoài lần quét, phải tìm lại theo khách. Trên GitHub cứ NHIP ms xét lại mỗi khách 1 lần
+# (trong KHUNG ms đầu của mỗi nhịp) để lượt nào cũng chỉ thêm vài khách, không bị chậm. Chạy trên máy thì xét hết luôn.
+XET_LAI_NHIP_MS, XET_LAI_KHUNG_MS = 3 * 3600 * 1000, 15 * 60 * 1000
 COL_MA_KHACH = "Mã khách"          # có cột này trong bảng đơn thì code tự điền, không có thì bỏ qua
 DAU, CUOI = "⚠ ", ". Kiểm tra xong thì gõ ok vào ô này"   # chữ khác (vd "ok") trong cột Cần kiểm tra = người đã xác nhận
 
@@ -574,6 +577,14 @@ def xep_hang_vao_dong(hang, dong):
     return gan, [(*k, sl) for k, sl in con.items()], [(rid, f) for rid, f in dong[1:] if rid not in gan]
 
 
+def can_tim_don_cu(sua, now_ms):
+    """Khách sửa MST lúc `sua`: lượt này có cần tìm lại các đơn cũ của khách không."""
+    tuoi = now_ms - sua
+    if tuoi < DOI_MST_GAN_DAY_MS: return True
+    if tuoi >= SO_NGAY_XET_LAI * MOT_NGAY_MS: return False
+    return not os.getenv("GITHUB_ACTIONS") or tuoi % XET_LAI_NHIP_MS < XET_LAI_KHUNG_MS
+
+
 def tim_don_cu(ds_ma, now_s):
     """Đơn tạo trong SO_NGAY_TIM_LAI ngày của các khách vừa đổi MST. API không lọc đơn theo mã khách được, nên tìm theo SĐT khách;
     khách nào tìm SĐT không ra thì tải đơn của cả khoảng ngày rồi tự lọc. Trả về (đơn, {khách đã thấy đủ đơn})."""
@@ -586,7 +597,7 @@ def tim_don_cu(ds_ma, now_s):
         return (resp.json() or {}) if resp is not None else {}
 
     don, du, con_lai = [], set(), []
-    for ma in ds_ma:
+    def tim_1_khach(ma):
         kh = next((c for c in lay("customers", customer_ids=ma).get("data") or [] if str(c.get("id")) == ma), {})
         thay, day_du = {}, True
         for sdt in {so_dt(p) for p in kh.get("phone_numbers") or [] if p}:
@@ -595,6 +606,10 @@ def tim_don_cu(ds_ma, now_s):
                   f"{sum(cua(o, ma) for o in b.get('data') or [])} đơn đúng khách")
             if int(b.get("total_pages") or 1) > 1: day_du = False
             thay.update({str(o.get("system_id")): o for o in b.get("data") or [] if cua(o, ma)})
+        return ma, thay, day_du
+
+    with ThreadPoolExecutor(max_workers=SO_LUONG_SONG_SONG) as ex: ket_qua = list(ex.map(tim_1_khach, ds_ma))
+    for ma, thay, day_du in ket_qua:
         if thay and day_du:
             du.add(ma)
             don += [o for o in thay.values() if (doc_gio_pos(o.get("inserted_at")) or 0) >= tu * 1000]
@@ -1067,7 +1082,7 @@ def main():
     dung_bang, ho_so, du_don, id_tim_them = bool(LARK_TABLE_CONG_TY), None, set(), set()
     if dung_bang:
         ho_so = tai_ho_so_cong_ty(headers)
-        vua_doi = [ma for ma, ds in (ho_so or {}).items() if any(end_ts * 1000 - h["sua"] < DOI_MST_GAN_DAY_MS for h in ds)]
+        vua_doi = [ma for ma, ds in (ho_so or {}).items() if any(can_tim_don_cu(h["sua"], end_ts * 1000) for h in ds)]
         da_tai = {str(o.get("system_id")) for o in don_pos}
         if vua_doi:
             ds, du_don = tim_don_cu(vua_doi, end_ts)
