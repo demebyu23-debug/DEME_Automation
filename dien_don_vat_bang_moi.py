@@ -124,6 +124,7 @@ def so_sanh():
     for r in me_moi:
         a = cu_id.get(id_cua(r)) or cu_chot.get(r["main_id"])
         chu = cho_khac(tom_tat(a, f_cu), tom_tat(r, f_moi)) if a else "⚠ Bảng cũ không có đơn này"
+        if str((pos.get(r["main_id"]) or {}).get("status")) in ("6", "7"): chu = ""      # đơn đã huỷ / xóa: không xuất hóa đơn, khỏi báo
         if chu: khac.append(f"   {id_cua(r)}: " + (f"xem cột '{COT_KHAC}'" if os.getenv("GITHUB_ACTIONS") else chu[2:].replace("\n", " | ")))
         if D.extract_text(r["fields"].get(COT_KHAC)) != chu: ghi.append({"record_id": r["record_id"], "fields": {COT_KHAC: chu}})
     print(f"-> So {len(me_moi)} đơn, {len(khac)} đơn khác bảng cũ")
@@ -134,7 +135,7 @@ def so_sanh():
     for r in me_cu:
         o = pos.get(r["main_id"]) or pos.get(id_cua(r))
         if id_cua(r) in moi_id or r["main_id"] in moi_chot or not o: continue
-        if D.TAG_KHAC_PHUC in the(o) or D.doc_so(o.get("total_price")) < D.DOANH_THU_TOI_THIEU: continue
+        if str(o.get("status")) in ("6", "7") or D.TAG_KHAC_PHUC in the(o) or D.doc_so(o.get("total_price")) < D.DOANH_THU_TOI_THIEU: continue
         chi_cu.append(id_cua(r))
     if chi_cu: print(f"!! {len(chi_cu)} đơn có ở bảng cũ mà bảng mới chưa có: {', '.join(sorted(chi_cu))}")
     if not co_cot: print(f"!! Bảng mới chưa có cột '{COT_KHAC}' loại Văn bản -> chỉ in log, chưa ghi."); return
