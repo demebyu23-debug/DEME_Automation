@@ -16,7 +16,7 @@ for _s in (sys.stdout, sys.stderr):      # để in được tiếng Việt trê
     if hasattr(_s, "reconfigure"): _s.reconfigure(encoding="utf-8", errors="replace")
 load_dotenv()
 
-PHIEN_BAN = "2026-12-29.3"
+PHIEN_BAN = "2026-12-29.5"
 
 
 class _InKemFile:
@@ -94,6 +94,10 @@ XOA_ME_TRUNG = True
 #        miễn là các dòng đó không có dữ liệu nhập tay khác với dòng được giữ.
 # False = dòng trùng có con chỉ báo để kiểm tra tay (như trước).
 XOA_ME_TRUNG_CO_CON = True
+
+# Xóa dòng con thừa ở bảng dùng công thức: đơn có nhiều dòng hơn "Số hàng hóa" (VD đơn cũ vừa huỷ, hoặc đơn bớt hàng).
+# Chỉ xóa dòng con đang TRỐNG Hàng hóa và không có dữ liệu nhập tay. False = chỉ báo trong log, không xóa.
+XOA_CON_THUA = True
 
 # Các cột do code tự ghi. Dữ liệu ở các cột này không tính là "nhập tay" khi xét xóa dòng trùng.
 COT_CODE_GHI = {"ID", "Tên người mua", "CCCD", "MST", "Tên đơn vị", "Địa chỉ", "SĐT",
@@ -598,7 +602,10 @@ def tim_don_cu(ds_ma, now_s):
 
     don, du, con_lai = [], set(), []
     def tim_1_khach(ma):
-        kh = next((c for c in lay("customers", customer_ids=ma).get("data") or [] if str(c.get("id")) == ma), {})
+        ds_kh = lay("customers", customer_ids=ma).get("data") or []
+        # mã khách trong đơn có thể khác mã POS trả về (khách gộp nhiều kênh) -> POS trả đúng 1 khách thì lấy luôn khách đó
+        kh = next((c for c in ds_kh if ma in (str(c.get("id")), str(c.get("customer_id")))), ds_kh[0] if len(ds_kh) == 1 else {})
+        if not kh.get("phone_numbers"): print(f"   khách {ma[:8]}: POS trả {len(ds_kh)} khách, không có SĐT để tìm")
         thay, day_du = {}, True
         for sdt in {so_dt(p) for p in kh.get("phone_numbers") or [] if p}:
             b = lay("orders", search=sdt, page_number=1, page_size=100, status="-1")
@@ -806,6 +813,20 @@ def batch_execute_lark(headers, records_url, items, action="create", ket_qua=Non
     return count
 
 
+def lay_vai_cot(headers, records_url, cot):
+    """Như lay_toan_bang nhưng chỉ lấy vài cột: bảng nhiều cột công thức / tra cứu thì nhanh hơn hẳn. Lỗi -> None."""
+    items, page_token = [], ""
+    while True:
+        params = {"page_size": 500}
+        if page_token: params["page_token"] = page_token
+        resp = request_with_retry("POST", f"{records_url}/search", headers=headers, params=params, json={"field_names": cot}, timeout=120)
+        if resp is None: return None
+        d = resp.json().get("data", {}) or {}
+        items += d.get("items") or []
+        if not d.get("has_more"): return items
+        page_token = d.get("page_token")
+
+
 def lay_toan_bang(headers, records_url):
     items, page_token = [], ""
     while True:
@@ -863,6 +884,38 @@ def xoa_records(headers, records_url, ids):
     return n
 
 
+def xoa_con_thua(headers, records_url, items, roots, loai_cot, bo_qua=()):
+    """Xóa dòng con thừa so với cột "Số hàng hóa". Trả về các record_id đã xóa.
+    Chỉ xóa khi số dòng đang có hàng hóa đúng bằng "Số hàng hóa", tức là chắc chắn các dòng trống kia là dư.
+    Không khớp (Lark chưa tính xong công thức, bảng sản phẩm bị thiếu...) thì để nguyên, lượt sau xét lại."""
+    theo_rec = {it.get("record_id"): it.get("fields") or {} for it in items}
+    xoa, tay = [], []
+    for r in roots:
+        n = int(doc_so(r["fields"].get("Số hàng hóa")))
+        dong = [r["record_id"], *r["child_records"]]
+        if n < 1 or len(dong) <= n or r["record_id"] in bo_qua: continue
+        co_hang = [x for x in dong if extract_text((theo_rec.get(x) or {}).get("Hàng hóa"))]
+        if len(co_hang) != n or r["record_id"] not in co_hang: continue
+        giu = {}
+        for x in co_hang:
+            for c, v in gia_tri_nhap_tay(theo_rec.get(x), loai_cot).items(): giu.setdefault(c, set()).add(v)
+        for x in dong:
+            f = theo_rec.get(x) or {}
+            if x in co_hang or get_linked_parent_record_id(f.get(COL_MUC_ME)) != r["record_id"]: continue
+            rieng = {c for c, v in gia_tri_nhap_tay(f, loai_cot).items() if c in COT_NHAP_TAY_HANG or v not in giu.get(c, set())}
+            if rieng: tay.append(f"{extract_text(f.get('ID'))} ({', '.join(sorted(rieng))})")
+            else: xoa.append((x, extract_text(f.get("ID"))))
+    if tay: print(f"   !! Dòng con thừa nhưng có dữ liệu nhập tay, không xóa: {'; '.join(tay)}")
+    if not xoa: return []
+    dem = {}
+    for _, i in xoa: dem[i] = dem.get(i, 0) + 1
+    print("   Dòng con thừa, trống hàng hóa: " + ", ".join(f"đơn {i}: {k} dòng" for i, k in dem.items()))
+    if not XOA_CON_THUA: return []
+    ids = [x for x, _ in xoa]
+    print(f"-> Xóa {xoa_records(headers, records_url, ids)}/{len(ids)} dòng con thừa")
+    return ids
+
+
 def chon_me_chinh(ds, main_id):
     """Trong các dòng mẹ cùng ID chốt: ưu tiên dòng có ID mới nối tay, rồi nhiều con, rồi nhiều dữ liệu."""
     def diem(r):
@@ -874,8 +927,13 @@ def chon_me_chinh(ds, main_id):
 def doc_don_len_lai(headers, records_url):
     """{ID gốc: {ID lên lại lần kế tiếp}}"""
     url = f"{records_url.rsplit('/tables/', 1)[0]}/tables/{LARK_TABLE_LEN_LAI}/records"
-    ke = {}
-    for it in lay_toan_bang(headers, url):
+    ke, t = {}, time.time()
+    co = lay_loai_cot(headers, url)
+    cot = [c for c in ("ID gốc", "ID gốc_raw", "ID mới 1", "ID mới 1_raw") if c in co]
+    dong = lay_vai_cot(headers, url, cot) if cot else None
+    if dong is None: dong = lay_toan_bang(headers, url)
+    print(f"   đọc bảng Đơn hoàn-huỷ lên lại: {len(dong)} dòng ({time.time() - t:.0f} giây)")
+    for it in dong:
         f = it.get("fields") or {}
         a, b = (extract_text(f.get(f"{c}_raw")) or extract_text(f.get(c)) for c in ("ID gốc", "ID mới 1"))
         a, b = a.replace(" ", ""), b.replace(" ", "")
@@ -1464,6 +1522,9 @@ def main():
     if xoa_du:
         print(f"-> Xóa {xoa_records(headers, records_url, xoa_du)} dòng con thừa (đơn đã bớt hàng)")
         fresh_items = [it for it in fresh_items if it.get("record_id") not in set(xoa_du)]
+    if not code_dien_hang:
+        da_xoa = set(xoa_con_thua(headers, records_url, fresh_items, fresh_lark_roots, cac_cot, me_trung))
+        fresh_items = [it for it in fresh_items if it.get("record_id") not in da_xoa]
     fresh_items += con_moi   # dòng con vừa tạo -> đưa vào để bước 5 tính đúng số con
 
     print(f"-> Thêm con: {added_subs_count} ({time.time() - t0:.0f} giây)")
