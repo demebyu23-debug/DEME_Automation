@@ -13,6 +13,15 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      PANCAKE_API_KEY: ${{ secrets.PANCAKE_API_KEY }}
+      PANCAKE_SHOP_ID: ${{ secrets.PANCAKE_SHOP_ID }}
+      LARK_APP_ID: ${{ secrets.LARK_APP_ID }}
+      LARK_APP_SECRET: ${{ secrets.LARK_APP_SECRET }}
+      LARK_BASE_APP_TOKEN: ${{ secrets.LARK_BASE_APP_TOKEN }}
+      LARK_TABLE_ID_CONG_TY: ${{ secrets.LARK_TABLE_ID_CONG_TY }}   # bảng Thông tin công ty
+      LARK_BASE_APP_TOKEN_KE_TOAN: ${{ secrets.LARK_BASE_APP_TOKEN_KE_TOAN }}   # Base Kế toán
+      TZ: Asia/Ho_Chi_Minh
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -28,12 +37,53 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run sync_pancake_orders
-        env:
-          PANCAKE_API_KEY: ${{ secrets.PANCAKE_API_KEY }}
-          PANCAKE_SHOP_ID: ${{ secrets.PANCAKE_SHOP_ID }}
-          LARK_APP_ID: ${{ secrets.LARK_APP_ID }}
-          LARK_APP_SECRET: ${{ secrets.LARK_APP_SECRET }}
-          LARK_BASE_APP_TOKEN: ${{ secrets.LARK_BASE_APP_TOKEN }}
-          TZ: Asia/Ho_Chi_Minh
+      - name: Bảng cũ
         run: python dien_don_xuat_vat_tu_dong.py
+
+      # Bảng mới đang xem xét: lỗi ở đây không ảnh hưởng bảng cũ. Muốn dừng thì xóa bước này.
+      - name: Bảng mới
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python dien_don_vat_bang_moi.py
+
+      # Bảng Kế toán 2026: phải tải lại hơn 6.000 đơn nên chỉ chạy 1 lần / giờ, không chạy mỗi 2 phút.
+      # Bước so bảng mới với bảng cũ cũng đi cùng nhịp này.
+      # Muốn thưa / dày hơn: sửa định dạng giờ bên dưới (VD +%Y-%m-%d = 1 lần / ngày).
+      - name: Xem giờ này đã chạy bảng Kế toán chưa
+        id: gio
+        if: ${{ !cancelled() }}
+        run: |
+          echo "khoa=ke-toan-$(date +%Y-%m-%d-%H)" >> "$GITHUB_OUTPUT"
+          date > da_chay_ke_toan.txt
+
+      - name: Tra dấu đã chạy
+        id: dau
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: da_chay_ke_toan.txt
+          key: ${{ steps.gio.outputs.khoa }}
+          lookup-only: true
+
+      - name: So bảng mới với bảng cũ
+        if: ${{ !cancelled() && steps.dau.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python dien_don_vat_bang_moi.py --so_sanh
+
+      - name: Bảng Kế toán
+        id: ke_toan
+        if: ${{ !cancelled() && steps.dau.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python dien_don_xuat_vat_ke_toan_tam_thoi.py capnhat
+
+      - name: Ghi dấu đã chạy
+        if: ${{ !cancelled() && steps.ke_toan.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: da_chay_ke_toan.txt
+          key: ${{ steps.gio.outputs.khoa }}

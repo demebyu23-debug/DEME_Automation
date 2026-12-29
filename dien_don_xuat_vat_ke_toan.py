@@ -13,6 +13,8 @@
 - Đơn có giảm giá: thêm 1 dòng CUỐI đơn, Tên hàng = "Sản phẩm tặng", Số lượng = 1,
   Đơn giá / Thành tiền / Tiền thuế = giá trị giảm giá (SỐ ÂM).
 - Đơn CHỈ có thẻ "VAT cá nhân" (không có "VAT công ty"): KHÔNG xuất thông tin công ty (MST, Tên công ty, Địa chỉ công ty).
+- Thuế suất theo NGÀY GIAO HÀNG THÀNH CÔNG (giờ VN): trước 01/01/2027 là 8%, từ 01/01/2027 là 10% (sửa ở MOC_THUE).
+  Sản phẩm trên POS đã khai 10% thì luôn giữ 10%, kể cả giao trước 01/01/2027. Khai mức khác (VD 0%, 5%) cũng giữ theo POS.
 - MST bỏ hết khoảng trắng. SĐT giữ nguyên như trên POS"""
 import os
 import time
@@ -38,7 +40,11 @@ LOC_THE_VAT = True         # True = chỉ lấy đơn có thẻ VAT
 VAT_TAG_NAMES = ["VAT", "VAT cá nhân", "VAT công ty"]
 TAG_VAT_CA_NHAN = "VAT cá nhân"
 TAG_VAT_CONG_TY = "VAT công ty"
-THUE_SUAT = 0.08           # dùng khi sản phẩm không có thuế suất riêng trên POS
+# Thuế suất theo ngày giao hàng thành công (giờ VN): (từ ngày, thuế suất), xếp từ cũ đến mới. Sau này đổi thuế thì thêm 1 dòng.
+MOC_THUE = [
+    ("2000-01-01", 0.08),
+    ("2027-01-01", 0.10),
+]
 GIA_DA_GOM_VAT = False     # False = giá trên POS là giá chưa VAT, dùng luôn làm đơn giá (không tách VAT)
 DELIVERED_STATUS = 3       # trạng thái "Đã nhận" (giao thành công)
 
@@ -206,6 +212,20 @@ def chuan_mst(mst):
     return "".join(str(mst or "").split())
 
 
+def thue_theo_ngay(ngay_giao):
+    ngay = ngay_giao.astimezone(VN_TZ).strftime("%Y-%m-%d")
+    return [t for tu, t in MOC_THUE if tu <= ngay][-1]
+
+
+def thue_san_pham(tax_rate, thue_don):
+    """Không khai trên POS, hoặc khai mức chung 8% / 10% -> theo ngày giao,
+    nhưng POS đã khai mức cao hơn (10%) thì giữ theo POS. Khai mức khác -> giữ mức riêng."""
+    if tax_rate in (None, ""): return thue_don
+    t = float(tax_rate)
+    if t >= 1: t /= 100                                  # POS ghi 8 thay vì 0.08
+    return max(t, thue_don) if any(abs(t - m) < 1e-9 for _, m in MOC_THUE) else t
+
+
 def nguon_don(order):
     platform = order.get("order_sources_name") or ""
     if platform.lower().startswith("tiktokshop"): return platform
@@ -247,6 +267,8 @@ def tao_dong(orders, tu_dt):
             "nguon": nguon_don(order),
             "kho": (order.get("warehouse_info") or {}).get("name") or "",
         }
+        thue_don = thue_theo_ngay(ngay_giao)
+
         # 1. Tính từng sản phẩm
         items = []
         for it in order.get("items") or []:
@@ -257,8 +279,7 @@ def tao_dong(orders, tu_dt):
             giam = float(it.get("total_discount") or 0)
             if not giam and it.get("discount_each_product"):
                 giam = float(it.get("discount_each_product")) * qty
-            thue = vi.get("tax_rate")
-            thue = float(thue) if thue not in (None, "") else THUE_SUAT   # thuế suất riêng của sản phẩm
+            thue = thue_san_pham(vi.get("tax_rate"), thue_don)
             he_so = (1 + thue) if GIA_DA_GOM_VAT else 1
             gia_goc = round(gia / he_so)                                   # giá gốc (chưa trừ giảm giá)
             gia_net = round((gia * qty - giam) / qty / he_so)              # giá đã trừ giảm giá (logic cũ)
@@ -306,7 +327,7 @@ def tao_dong(orders, tu_dt):
             tong_giam = max(giam_don, giam_items)                    # đơn giá là giá gốc -> ghi toàn bộ giảm giá
         # thuế suất của dòng giảm giá = thuế suất bình quân của hàng trong đơn (theo giá trị)
         co_so = sum(x["don_gia"] * x["qty"] for x in items)
-        thue_chung = (sum(x["don_gia"] * x["qty"] * x["thue"] for x in items) / co_so) if co_so > 0 else THUE_SUAT
+        thue_chung = (sum(x["don_gia"] * x["qty"] * x["thue"] for x in items) / co_so) if co_so > 0 else thue_don
         if GIA_DA_GOM_VAT: tong_giam /= (1 + thue_chung)
         if dong_don and round(tong_giam) > 0:
             gia_giam = -round(tong_giam)

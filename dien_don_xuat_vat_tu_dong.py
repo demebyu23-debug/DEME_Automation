@@ -1,7 +1,9 @@
 import os
+import sys
 import time
 import requests
 import json
+import re
 import ast
 import threading
 import unicodedata
@@ -10,7 +12,29 @@ from difflib import SequenceMatcher
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 
+for _s in (sys.stdout, sys.stderr):      # để in được tiếng Việt trên Windows
+    if hasattr(_s, "reconfigure"): _s.reconfigure(encoding="utf-8", errors="replace")
 load_dotenv()
+
+PHIEN_BAN = "2026-12-29.1"
+
+
+class _InKemFile:
+    """In ra màn hình và lưu luôn vào file log (UTF-8, không lỗi font)."""
+    def __init__(self, man_hinh, duong_dan):
+        self.man_hinh, self.file = man_hinh, open(duong_dan, "w", encoding="utf-8")
+    def write(self, x):
+        self.man_hinh.write(x); self.file.write(x); self.file.flush()
+        return len(x)
+    def flush(self):
+        self.man_hinh.flush()
+    def __getattr__(self, ten):
+        return getattr(self.man_hinh, ten)
+
+
+if "--thu" in sys.argv:
+    FILE_LOG = "log_" + os.path.splitext(os.path.basename(sys.argv[0]))[0] + ".txt"
+    sys.stdout = _InKemFile(sys.stdout, FILE_LOG)
 
 # Đọc từ biến môi trường (GitHub Secrets) — KHÔNG hardcode trong code
 # Cần 5 secret: PANCAKE_API_KEY, PANCAKE_SHOP_ID, LARK_APP_ID, LARK_APP_SECRET, LARK_BASE_APP_TOKEN
@@ -20,6 +44,28 @@ LARK_APP_ID = os.getenv("LARK_APP_ID", "").strip()
 LARK_APP_SECRET = os.getenv("LARK_APP_SECRET", "").strip()
 LARK_APP_TOKEN = os.getenv("LARK_BASE_APP_TOKEN", "").strip()
 LARK_TABLE_ID = os.getenv("LARK_TABLE_ID_ORDERS", "").strip() or "tblBzXKFjP0eIy8s"
+
+# Bảng "Thông tin công ty" (webhook ghi vào), cùng Base với bảng đơn. Để trống = chạy như bản cũ, chỉ lấy theo POS.
+LARK_APP_TOKEN_CONG_TY = LARK_APP_TOKEN
+LARK_TABLE_CONG_TY = os.getenv("LARK_TABLE_ID_CONG_TY", "").strip()
+# Chạy thử, chỉ in log, KHÔNG ghi / xóa gì trên Lark:  python dien_don_xuat_vat_tu_dong.py --thu   (hoặc biến CHAY_THU=1)
+CHAY_THU = "--thu" in sys.argv or os.getenv("CHAY_THU", "").strip() == "1"
+# Mặc định sửa thông tin VAT ở mọi trạng thái. Muốn khóa trạng thái nào (vd đã xuất hóa đơn) thì thêm tên vào đây.
+TRANG_THAI_KHOA = set()
+NGAY_GOM_DON = 5                   # khách đổi nhiều MST: chỉ chia MST cho các đơn tạo cách đơn cuối không quá 5 ngày
+COL_KIEM_TRA = "Cần kiểm tra"      # cột Văn bản trong bảng đơn; chưa có cột thì chỉ in log
+CHO_NHAP_XONG_MS = 3 * 60 * 1000   # hồ sơ vừa sửa trong 3 phút: chờ sale nhập xong mới lấy (POS tự lưu từng ô)
+SO_NGAY_TIM_LAI = 30               # khách vừa đổi MST: tìm lại cả các đơn tạo trong 30 ngày của khách đó
+DOI_MST_GAN_DAY_MS = 30 * 60 * 1000
+MOT_NGAY_MS = 24 * 3600 * 1000
+COL_MA_KHACH = "Mã khách"          # có cột này trong bảng đơn thì code tự điền, không có thì bỏ qua
+DAU, CUOI = "⚠ ", ". Kiểm tra xong thì gõ ok vào ô này"   # chữ khác (vd "ok") trong cột Cần kiểm tra = người đã xác nhận
+
+
+# Bảng "Đơn hoàn-huỷ lên lại" (cùng Base với bảng đơn), để biết đơn làm lại nhiều lần: A -> B -> C
+LARK_TABLE_LEN_LAI = os.getenv("LARK_TABLE_ID_LEN_LAI", "").strip() or "tbl9JojdcmVFzYQD"
+
+CHU_RAC = {"undefined", "null"}      # POS đôi khi trả về đúng chữ này thay cho ô trống
 
 COL_MUC_ME = "Các mục mẹ"
 MAX_RETRIES = 3
@@ -47,7 +93,9 @@ XOA_ME_TRUNG_CO_CON = True
 
 # Các cột do code tự ghi. Dữ liệu ở các cột này không tính là "nhập tay" khi xét xóa dòng trùng.
 COT_CODE_GHI = {"ID", "Tên người mua", "CCCD", "MST", "Tên đơn vị", "Địa chỉ", "SĐT",
-                "Email nhận hóa đơn", "Ngày điền xuất VAT", COL_MUC_ME}
+                "Email nhận hóa đơn", "Ngày điền xuất VAT", COL_MUC_ME, COL_KIEM_TRA, COL_MA_KHACH,
+                "Hàng hóa", "Sản phẩm", "Đơn giá thực tế", "Số lượng thực tế",
+                "Trạng thái cũ", "Trạng thái mới", "Trạng thái", "Giảm giá", "Doanh thu POS"}
 # Loại cột Lark tự tính (công thức, tra cứu, ngày tạo/sửa, người tạo/sửa, số tự tăng): bỏ qua khi xét
 LOAI_COT_TU_DONG = {19, 20, 1001, 1002, 1003, 1004, 1005}
 
@@ -215,6 +263,11 @@ def get_linked_parent_record_id(raw_muc_me):
     return None
 
 
+def an(x):
+    """Repo GitHub đang public nên ai cũng đọc được log -> không in MST, tên công ty khi chạy trên GitHub."""
+    return "(ẩn)" if x and os.getenv("GITHUB_ACTIONS") else x
+
+
 def is_root_record(fields):
     """Dòng mẹ = cột 'Các mục mẹ' không trỏ tới dòng nào."""
     return get_linked_parent_record_id(fields.get(COL_MUC_ME)) is None
@@ -325,9 +378,404 @@ def chunk_list(lst, n):
         yield lst[i:i + n]
 
 
+# ================== GHÉP THÔNG TIN CÔNG TY THEO GIỜ (đọc bảng "Thông tin công ty") ==================
+_loi_tai = {"pancake": False}   # tải thiếu trang đơn -> lần chạy này không ghép công ty
+
+
+def chu(v):
+    """Đọc ô văn bản của Lark, nối đủ các đoạn."""
+    if isinstance(v, list): return "".join(chu(x) for x in v).strip()
+    if isinstance(v, dict): return str(v.get("text") or "").strip()
+    return extract_text(v)
+
+
+def doc_gio_pos(x):
+    """Giờ của POS (UTC) -> mili giây. Không đọc được -> None."""
+    try:
+        d = datetime.fromisoformat(str(x).strip().replace("Z", "+00:00"))
+        if d.tzinfo is None: d = d.replace(tzinfo=timezone.utc)
+        return int(d.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def gio_vn(ms):
+    if not ms: return "?"
+    return (datetime.fromtimestamp(ms / 1000, timezone.utc) + timedelta(hours=7)).strftime("%d/%m/%y %H:%M")
+
+
+def gio_gan_the(order):
+    """Giờ gắn thẻ VAT công ty (lần gần nhất trong lịch sử đơn). Gắn ngay lúc tạo đơn thì lấy giờ tạo đơn."""
+    co = lambda ds: any(normalize_tag((t or {}).get("name")) == TAG_VAT_CONG_TY for t in ds or [] if isinstance(t, dict))
+    gio = [doc_gio_pos(h.get("updated_at")) for h in order.get("histories") or [] if isinstance(h, dict)
+           and isinstance(h.get("tags"), dict) and co(h["tags"].get("new")) and not co(h["tags"].get("old"))]
+    return max((g for g in gio if g), default=None) or doc_gio_pos(order.get("inserted_at"))
+
+
+def so_dt(x):
+    d = "".join(ch for ch in str(x or "") if ch.isdigit())
+    return "0" + d[2:] if d.startswith("84") and len(d) >= 11 else d
+
+
+def trung_mst(a, b):
+    a, b = chuan_mst(a), chuan_mst(b)
+    if not a or not b: return False
+    return a == b or (a[:10] == b[:10] and 12 not in (len(a), len(b)))   # 12 số = CCCD, phải trùng đủ
+
+
+def tai_ho_so_cong_ty(headers):
+    """{mã khách: [hồ sơ theo thứ tự]}. Trả về None nếu đọc lỗi (không dùng dữ liệu đọc dở)."""
+    url = f"https://open.larksuite.com/open-apis/bitable/v1/apps/{LARK_APP_TOKEN_CONG_TY}/tables/{LARK_TABLE_CONG_TY}/records"
+    out, page_token = {}, ""
+    while True:
+        params = {"page_size": 500}
+        if page_token: params["page_token"] = page_token
+        resp = request_with_retry("GET", url, headers=headers, params=params, timeout=120)
+        if resp is None: return None
+        d = resp.json().get("data", {}) or {}
+        for it in d.get("items") or []:
+            f = it.get("fields") or {}
+            ma = chu(f.get("Mã khách"))
+            if not ma: continue
+            so = lambda k: int(float(chu(f.get(k)) or 0))
+            tao = so("Tạo lúc")
+            # Hồ sơ nạp từ POS: "Tạo lúc" là ngày tạo khách, không phải giờ nhập MST -> coi như có trước mọi đơn
+            nap = "Nạp từ POS" in chu(f.get("Lịch sử sửa"))
+            out.setdefault(ma, []).append({
+                "so": so("Hồ sơ số"), "tao": 0 if nap else tao, "sua": so("Cập nhật lúc") if nap else max(tao, so("Cập nhật lúc")),
+                "mst": chuan_mst(chu(f.get("MST"))), "ten": chu(f.get("Tên đơn vị")),
+                "da_xoa": chu(f.get("Trạng thái")) == "Đã xoá trên POS",
+                "fields": {**{k: chu(f.get(k)) for k in COMPANY_FIELDS}, "MST": chuan_mst(chu(f.get("MST")))},
+            })
+        if not d.get("has_more"): break
+        page_token = d.get("page_token")
+    for ds in out.values(): ds.sort(key=lambda h: (h["tao"], h["so"]))
+    return out
+
+
+def gom_cong_ty(ds):
+    """Gộp các hồ sơ liền nhau của cùng 1 công ty (trùng MST, hoặc cùng tên do sale sửa lại MST gõ sai)."""
+    nhom = []
+    for h in ds:
+        if nhom:
+            c = nhom[-1][-1]
+            a, b = bo_dau(c["ten"]), bo_dau(h["ten"])
+            if trung_mst(c["mst"], h["mst"]) or (a and b and SequenceMatcher(None, a, b).ratio() >= NGUONG_TEN_GIONG):
+                nhom[-1].append(h); continue
+        nhom.append([h])
+    return nhom
+
+
+def ma_mat_hang(order):
+    """Các mã sản phẩm trong đơn, để biết 2 đơn có phải tách từ 1 đơn không."""
+    out = set()
+    for it in order.get("items") or []:
+        tt = it.get("variation_info") or {}
+        ma = it.get("product_id") or tt.get("product_id") or tt.get("name") or it.get("variation_id")
+        if ma: out.add(str(ma))
+    return out
+
+
+def la_don_tach(cum):
+    """Các đơn tạo trong vòng 1 ngày và sản phẩm giống nhau từ một nửa trở lên."""
+    if max(o["tao"] for o in cum) - min(o["tao"] for o in cum) > 24 * 3600 * 1000: return False
+    dau = cum[0]["mat_hang"]
+    return all(dau and o["mat_hang"] and len(dau & o["mat_hang"]) / len(dau | o["mat_hang"]) >= 0.5 for o in cum[1:])
+
+
+# ================== HÀNG HÓA (thay các cột công thức tra bảng POS Sản phẩm / Đơn hàng) ==================
+# Bảng cũ: TẮT, hàng hóa vẫn do công thức trên Lark tính. File dien_don_vat_bang_moi.py bật lên cho bảng mới.
+DUNG_HANG_HOA = False
+COT_HANG_HOA = ("Hàng hóa", "Đơn giá thực tế", "Số lượng thực tế")
+COT_NHAP_TAY_HANG = ("Nội dung xuất VAT", "Đơn giá xuất VAT", "Số lượng xuất VAT")
+DOANH_THU_TOI_THIEU = 50000        # đơn dưới mức này không tạo dòng mới (đơn đã có trong bảng vẫn cập nhật)
+TRANG_THAI_POS = {0: "Mới", 2: "Đã gửi hàng", 3: "Đã nhận", 4: "Đang hoàn", 5: "Đã hoàn", 6: "Đã huỷ", 7: "Đã xóa",
+                  9: "Chờ chuyển hàng", 13: "Đã in"}
+QUY_TAC_TEN = [   # xét từ trên xuống, giống công thức [Tên hàng hóa]
+    (("áo gile",), "Áo gile đồng phục"), (("mũ lưỡi trai", "mũ nửa đầu"), "Nón đồng phục"),
+    (("tạp dề ngắn xẻ giữa",), "Tạp dề ngắn xẻ giữa"), (("mũ",), "Mũ đồng phục"), (("nón",), "Nón đồng phục"),
+    (("snapfit workwear",), "Tạp dề chống nước có cúc"), (("aquatex", "chống nước"), "Tạp dề chống nước"),
+    (("đeo vai", "canvastique", "dáng dài"), "Tạp dề dài"), (("dáng ngắn",), "Tạp dề ngắn"),
+    (("sơ mi",), "Áo sơ mi đồng phục"), (("phông", "oversize", "thun"), "Áo phông đồng phục"),
+    (("polo", "pique"), "Áo polo đồng phục"), (("bếp",), "Áo bếp đồng phục"), (("hoodie",), "Áo"),
+    (("đồng phục", "uniform", "dongphucdeme"), "Áo đồng phục")]
+
+
+def doc_so(v):
+    try: return float(extract_text(v).replace("₫", "").replace(",", "") or 0)
+    except ValueError: return 0.0
+
+
+def ten_hang_hoa(mau_ma, ma_sp):
+    m = normalize_tag(mau_ma)
+    return next((ten for tu, ten in QUY_TAC_TEN if any(t in m for t in tu)), str(ma_sp or "").strip())
+
+
+def hang_cua_don(order):
+    """({(tên hàng, đơn giá): số lượng}, [mẫu mã]). Gộp theo tên + giá, bỏ hàng giá 0 trừ Cờ."""
+    hang, mau = {}, []
+    for it in (order or {}).get("items") or []:
+        tt = it.get("variation_info") or {}
+        ma_sp, gia = tt.get("product_display_id") or "", doc_so(tt.get("retail_price"))
+        if gia <= 0 and ma_sp != "Cờ": continue
+        mm = str(tt.get("display_id") or tt.get("name") or "").strip()
+        k = (ten_hang_hoa(mm, ma_sp), gia)
+        hang[k] = hang.get(k, 0) + doc_so(it.get("quantity"))
+        if mm and mm not in mau: mau.append(mm)
+    return hang, mau
+
+
+def ten_trang_thai(order):
+    return TRANG_THAI_POS.get(order.get("status"), "") if order else ""
+
+
+def chon_don_lay_hang(don_cu, don_moi):
+    """Có ID mới: đơn cũ hoàn -> hàng đơn cũ; còn lại -> hàng đơn mới (ID chốt).
+    Đơn mới không có trên POS hoặc cũng đã huỷ / hoàn -> hàng đơn cũ."""
+    if not don_moi: return don_cu
+    if not don_cu: return don_moi
+    if "hoàn" in ten_trang_thai(don_cu).lower(): return don_cu
+    if don_moi.get("status") in (4, 5, 6, 7): return don_cu
+    return don_moi
+
+
+def tim_don_pos(ma):
+    resp = request_with_retry("GET", f"https://pos.pages.fm/api/v1/shops/{PANCAKE_SHOP_ID}/orders", timeout=120, params={
+        "api_key": PANCAKE_API_KEY, "search": ma, "page_number": 1, "page_size": 50, "status": "-1"})
+    ds = ((resp.json() or {}).get("data") or []) if resp is not None else []
+    don = next((o for o in ds if str(o.get("system_id")) == ma), None)
+    if not don: print(f"   !! Không tìm được đơn {ma} trên POS (kết quả tìm: {len(ds)} đơn), chưa điền hàng hóa cho đơn này")
+    return don
+
+
+def xep_hang_vao_dong(hang, dong):
+    """hang: {(tên, giá): sl}; dong: [(record_id, fields)] dòng mẹ đứng đầu, rồi các dòng con theo STT.
+    Trả về ({record_id: (tên, giá, sl)}, [hàng cần tạo thêm dòng], [dòng con thừa]).
+    Dòng đang đúng mặt hàng thì giữ nguyên chỗ, để giá / số lượng xuất VAT nhập tay không bị lệch sang hàng khác."""
+    con, gan = dict(hang), {}
+    ten_gia = lambda f: (extract_text(f.get("Hàng hóa")), doc_so(f.get("Đơn giá thực tế")))
+    tay = lambda f: any(extract_text(f.get(c)) for c in COT_NHAP_TAY_HANG)
+    for rid, f in dong:                                        # 1. đúng tên + giá
+        k = ten_gia(f)
+        if k in con: gan[rid] = (*k, con.pop(k))
+    for rid, f in dong:                                        # 2. đúng tên, giá đã đổi
+        if rid in gan: continue
+        k = next((k for k in con if k[0] == ten_gia(f)[0]), None)
+        if k: gan[rid] = (*k, con.pop(k))
+    for uu_tien in (False, True):                              # 3. hàng mới -> dòng trống trước, dòng mẹ có nhập tay sau
+        for i, (rid, f) in enumerate(dong):
+            if con and rid not in gan and tay(f) == uu_tien and (not uu_tien or i == 0):
+                k = next(iter(con)); gan[rid] = (*k, con.pop(k))
+    me = dong[0][0]
+    if me not in gan and gan:                                  # 4. dòng mẹ mất hàng -> lấy hàng của dòng con không nhập tay
+        for rid, f in reversed(dong[1:]):
+            if rid in gan and not tay(f): gan[me] = gan.pop(rid); break
+    return gan, [(*k, sl) for k, sl in con.items()], [(rid, f) for rid, f in dong[1:] if rid not in gan]
+
+
+def tim_don_cu(ds_ma, now_s):
+    """Đơn tạo trong SO_NGAY_TIM_LAI ngày của các khách vừa đổi MST. API không lọc đơn theo mã khách được, nên tìm theo SĐT khách;
+    khách nào tìm SĐT không ra thì tải đơn của cả khoảng ngày rồi tự lọc. Trả về (đơn, {khách đã thấy đủ đơn})."""
+    goc = f"https://pos.pages.fm/api/v1/shops/{PANCAKE_SHOP_ID}"
+    tu = now_s - SO_NGAY_TIM_LAI * 86400
+    cua = lambda o, ma: ma in ((o.get("customer") or {}).get("id"), (o.get("customer") or {}).get("customer_id"))
+
+    def lay(duong, **q):
+        resp = request_with_retry("GET", f"{goc}/{duong}", params={"api_key": PANCAKE_API_KEY, **q}, timeout=120)
+        return (resp.json() or {}) if resp is not None else {}
+
+    don, du, con_lai = [], set(), []
+    for ma in ds_ma:
+        kh = next((c for c in lay("customers", customer_ids=ma).get("data") or [] if str(c.get("id")) == ma), {})
+        thay, day_du = {}, True
+        for sdt in {so_dt(p) for p in kh.get("phone_numbers") or [] if p}:
+            b = lay("orders", search=sdt, page_number=1, page_size=100, status="-1")
+            print(f"   tìm SĐT khách {ma[:8]}: {len(b.get('data') or [])} đơn, {b.get('total_pages')} trang, "
+                  f"{sum(cua(o, ma) for o in b.get('data') or [])} đơn đúng khách")
+            if int(b.get("total_pages") or 1) > 1: day_du = False
+            thay.update({str(o.get("system_id")): o for o in b.get("data") or [] if cua(o, ma)})
+        if thay and day_du:
+            du.add(ma)
+            don += [o for o in thay.values() if (doc_gio_pos(o.get("inserted_at")) or 0) >= tu * 1000]
+        else: con_lai.append(ma)
+    if con_lai:
+        trang, tong = 1, 1
+        while trang <= min(tong, 40):
+            b = lay("orders", page_number=trang, page_size=PANCAKE_PAGE_SIZE, status="-1", updateStatus="inserted_at",
+                    startDateTime=tu, endDateTime=now_s)
+            if not b.get("data"): break
+            tong = int(b.get("total_pages") or 1)
+            don += [o for o in b["data"] if any(cua(o, ma) for ma in con_lai)]
+            trang += 1
+        if trang > tong: du |= set(con_lai)
+    print(f"-> {len(ds_ma)} khách vừa đổi MST: tìm theo SĐT được {len(ds_ma) - len(con_lai)} khách, {len(con_lai)} khách phải quét {SO_NGAY_TIM_LAI} ngày")
+    return don, du
+
+
+def gan_ho_so_vao_don(orders, ho_so, start_ms, du_don=(), da_khoa=()):
+    """Gắn cho mỗi đơn công ty: hồ sơ của khách, và đơn công ty kế tiếp của cùng khách."""
+    theo_khach = {}
+    for o in orders:
+        if o["chi_ca_nhan"]: continue
+        ma = next((m for m in o["ma_khach"] if m in ho_so), None)
+        o["ho_so"] = ho_so.get(ma)
+        o["lau"] = bool(o["tao"] and o["tao"] < start_ms)
+        o["qua_cu"] = o["lau"] and ma not in du_don            # có thể thiếu đơn kế tiếp vì nằm ngoài khoảng quét
+        if ma and o["tao"] and not o["has_khac_phuc"] and not o["da_huy"]: theo_khach.setdefault(ma, []).append(o)
+    for ds in theo_khach.values():
+        ds.sort(key=lambda o: (o["tao"], o["system_id"]))
+        for i, o in enumerate(ds):
+            o["sau"] = ds[i + 1] if i + 1 < len(ds) else None
+        # Các đơn tạo liền nhau rồi mới nhập MST -> ghép theo giờ gắn thẻ
+        cum = []
+        for o in ds:
+            cum.append(o)
+            if nhom_cua_don(o) or not o["sau"]:
+                con = [x for x in cum if x["system_id"] not in da_khoa]      # đơn đã xuất hóa đơn không tính
+                if len(con) >= 2: ghep_nhieu_don(con, nhom_cua_don(o))
+                cum = []
+
+
+def ngay_vn(ms):
+    return (ms + 7 * 3600 * 1000) // MOT_NGAY_MS
+
+
+def ghep_nhieu_don(cum, nhom):
+    """cum: các đơn tạo trước khi có MST mới; nhom: các công ty nhập sau đó, theo thứ tự nhập.
+    1. Giờ gắn thẻ xen kẽ với giờ nhập MST -> ghép chắc chắn
+    2. Đơn tách (cùng ngày, sản phẩm giống nhau) -> điền lần lượt
+    3. Số MST = số đơn -> điền lần lượt. Ít MST hơn số đơn -> các đơn tạo sát giờ nhau dùng chung 1 MST
+    Chỉ cảnh báo khi phải đoán giữa các đơn CÙNG NGÀY; đơn khác ngày thì không."""
+    cum = [o for o in cum if cum[-1]["tao"] - o["tao"] <= NGAY_GOM_DON * MOT_NGAY_MS]   # đơn cũ hơn: giữ MST đang có
+    if len(cum) < 2 or not nhom or any(o["qua_cu"] or not o["gan_the"] for o in cum): return
+    cum = sorted(cum, key=lambda o: (ngay_vn(o["tao"]), o["gan_the"], o["tao"]))
+    ngay_cuoi = [o for o in cum if ngay_vn(o["tao"]) == ngay_vn(cum[-1]["tao"])]
+    gio = [g[0]["tao"] for g in nhom]
+
+    if len(nhom) == 1:
+        # Khác ngày: MST mới chỉ của đợt đơn cuối, đơn các ngày trước giữ MST đang có
+        if len(ngay_cuoi) < 2: return
+        if ngay_cuoi[-1]["gan_the"] > gio[0] and ngay_cuoi[-1]["gan_the"] > ngay_cuoi[-1]["tao"]:
+            for o in ngay_cuoi: o["ghep_the"] = nhom[0][-1]
+        elif la_don_tach(ngay_cuoi): dien_lan_luot(ngay_cuoi, nhom)
+        else: dien_tam([(o, nhom[0][-1]) for o in ngay_cuoi], nhom)
+        return
+
+    if len(nhom) == len(cum):
+        the = [o["gan_the"] for o in cum]
+        if all(gio[i] < the[i + 1] and the[i] < gio[i + 1] for i in range(len(cum) - 1)):
+            for o, g in zip(cum, nhom): o["ghep_the"] = g[-1]
+            return
+    # Đợt cuối là đơn tách và đủ MST cho đợt đó -> MST mới là của riêng đợt đó
+    if 2 <= len(ngay_cuoi) and len(nhom) <= len(ngay_cuoi) and la_don_tach(ngay_cuoi): return dien_lan_luot(ngay_cuoi, nhom)
+
+    ro_rang = True
+    if len(nhom) > len(cum):
+        cap, ro_rang = list(zip(cum, nhom[-len(cum):])), False       # dư MST: lấy các MST nhập sau cùng
+    elif len(nhom) == len(cum):
+        cap = list(zip(cum, nhom))
+    else:
+        # Cắt ở các khoảng cách thời gian lớn nhất giữa 2 đơn liền nhau
+        cum = sorted(cum, key=lambda o: o["tao"])
+        cach = [cum[i + 1]["tao"] - cum[i]["tao"] for i in range(len(cum) - 1)]
+        cat = sorted(range(len(cach)), key=lambda i: -cach[i])
+        chon, con_lai = cat[:len(nhom) - 1], cat[len(nhom) - 1:]
+        ro_rang = min(cach[i] for i in chon) >= 2 * max(cach[i] for i in con_lai)   # các đơn cách đều nhau -> không rõ
+        cap, k = [], 0
+        for i, o in enumerate(cum):
+            cap.append((o, nhom[k]))
+            if i in chon: k += 1
+    cung_ngay = len({ngay_vn(o["tao"]) for o in cum}) < len(cum)
+    cap = [(o, g[-1]) for o, g in cap]
+    if ro_rang and not cung_ngay:
+        for o, h in cap: o["ghep_the"] = h
+    else: dien_tam(cap, nhom)
+
+
+def dien_lan_luot(cum, nhom):
+    for i, o in enumerate(cum):
+        if i < len(nhom): o["ghep_the"] = nhom[i][-1]
+        else: o["cho_mst"] = f"Đơn tách hóa đơn, chưa có MST thứ {i + 1} (khách mới nhập {len(nhom)} MST cho {len(cum)} đơn)"
+
+
+def dien_tam(cap, nhom):
+    cb = "ĐIỀN TẠM theo thứ tự: " + "; ".join(f"đơn {o['system_id']} = {h['mst']}" for o, h in cap) \
+         + ". Sai thì sửa lại MST"
+    for o, h in cap: o["ghep_tam"] = (h, cb, nhom)
+
+
+def nhom_cua_don(o):
+    """Các công ty được nhập từ lúc tạo đơn đến trước khi khách có đơn công ty tiếp theo."""
+    het = o["sau"]["tao"] if o.get("sau") else float("inf")
+    return gom_cong_ty([h for h in o["ho_so"] if h["mst"] and o["tao"] <= h["tao"] < het])
+
+
+def chon_cong_ty(o, lark_mst, now_ms, lark_cb=""):
+    """Trả về (kiểu, hồ sơ, cảnh báo). Kiểu:
+    pos     : khách chưa có hồ sơ -> làm như bản cũ, lấy theo POS
+    cho     : hồ sơ đang được nhập dở -> lần này chưa đụng tới
+    chac    : ghi hồ sơ này vào đơn, kể cả khi đơn đang có công ty khác
+    ke_thua : dùng lại công ty gần nhất trước đơn, chỉ ghi khi đơn trống hoặc đang là cùng công ty
+    giu     : không ghi công ty, giữ nguyên những gì đang có"""
+    ds = o.get("ho_so")
+    if not ds: return "pos", None, ""
+    if any(now_ms - h["sua"] < CHO_NHAP_XONG_MS for h in ds): return "cho", None, ""
+    co_mst = [h for h in ds if h["mst"]]
+
+    # 0. Người đã kiểm tra và gõ ok -> giữ MST đang có, chỉ lấy tên / địa chỉ theo MST đó
+    if lark_cb and not lark_cb.startswith(DAU):
+        h = next((h for h in reversed(co_mst) if trung_mst(h["mst"], lark_mst)), None)
+        return ("chac", h, "") if h else ("giu", None, "")
+
+    # 1. Sale ghi "MST: ..." trong ghi chú đơn -> ưu tiên cao nhất
+    if o["mst_ghi_chu"]:
+        h = next((h for h in reversed(co_mst) if trung_mst(h["mst"], o["mst_ghi_chu"])), None)
+        if h: return "chac", h, ""
+        if trung_mst(lark_mst, o["mst_ghi_chu"]): return "giu", None, ""
+        return "giu", None, f"Ghi chú đơn có MST {o['mst_ghi_chu']} nhưng khách chưa có hồ sơ công ty này"
+    if not o["tao"]: return "giu", None, "Không đọc được giờ tạo đơn"
+
+    if o["da_huy"]: return "giu", None, ""     # đơn đã hủy / xóa: không cần ghép
+
+    # 2. Đơn tạo cùng lúc: ghép theo giờ gắn thẻ
+    if o.get("ghep_the"): return "chac", o["ghep_the"], ""
+    if o.get("cho_mst"): return "giu", None, o["cho_mst"]
+    if o.get("ghep_tam"):
+        h, cb, nhom = o["ghep_tam"]
+        g = next((g for g in nhom if any(trung_mst(x["mst"], lark_mst) for x in g)), None)
+        if lark_cb == DAU + cb + CUOI and lark_mst and not trung_mst(lark_mst, h["mst"]):   # người đã sửa MST khác bản điền tạm
+            return ("chac", g[-1], cb) if g else ("giu", None, cb)
+        return "chac", h, cb
+
+    # 3. Ghép theo giờ
+    nhom, sau = nhom_cua_don(o), o.get("sau")
+    trong = lambda g: any(trung_mst(h["mst"], lark_mst) for h in g)
+    truoc = [h for h in co_mst if h["tao"] < o["tao"]]
+    # Sale luôn tạo đơn trước rồi mới nhập MST -> MST nhập trong khoảng này là của đơn này; nhập nhiều lần thì lấy lần cuối
+    if nhom:
+        h = nhom[-1][-1]
+        if o["qua_cu"]:       # không chắc đã thấy hết các đơn sau của khách
+            if not lark_mst: return "chac", h, f"Đơn tạo quá {UPDATED_WITHIN_DAYS} ngày mới có MST, kiểm tra lại có đúng của đơn này không"
+            return ("chac", h, "") if any(trong(g) for g in nhom) else ("giu", None, "")
+        return "chac", h, ""
+    ke = lambda gs: ", ".join(f"{g[-1]['mst']} ({g[-1]['ten']})" for g in gs)
+    x = sau
+    while x and not nhom_cua_don(x): x = x.get("sau")
+    nhom_sau = nhom_cua_don(x) if x else []      # MST mới nhập sau khi đã có các đơn tiếp theo
+    cb = f"MST nhập sau khi khách đã có đơn tiếp theo, kiểm tra có dùng cho đơn này không: {ke(nhom_sau)}"
+    if truoc:
+        if truoc[-1]["da_xoa"] and truoc[-1]["sua"] < o["tao"]: return "giu", None, ""
+        return "ke_thua", truoc[-1], ""
+    return "giu", None, cb if nhom_sau and not lark_mst else ""
+
+
 def batch_execute_lark(headers, records_url, items, action="create", ket_qua=None):
     """Ghi theo lô SO_DONG_MOI_LO_GHI dòng.
     ket_qua (list): nếu truyền vào, thêm {record_id, fields} của các dòng ghi thành công (để bước sau khỏi tìm lại)."""
+    if CHAY_THU:
+        ten = "TẠO" if action == "create" else "SỬA"
+        for it in items: print(f"   [CHẠY THỬ - {ten}] {it.get('record_id', '')} {json.dumps(it['fields'], ensure_ascii=False)}")
+        return 0
     count = 0
     endpoint = f"{records_url}/batch_create" if action == "create" else f"{records_url}/batch_update"
     for chunk in chunk_list(items, SO_DONG_MOI_LO_GHI):
@@ -389,6 +837,9 @@ def gia_tri_nhap_tay(fields, loai_cot):
 
 
 def xoa_records(headers, records_url, ids):
+    if CHAY_THU:
+        print(f"   [CHẠY THỬ - XÓA] {ids}")
+        return 0
     n = 0
     for chunk in chunk_list(ids, 500):
         resp = request_with_retry("POST", f"{records_url}/batch_delete", headers=headers, json={"records": chunk})
@@ -402,6 +853,61 @@ def chon_me_chinh(ds, main_id):
         noi_tay = 1 if extract_text(r["fields"].get("ID")) != main_id else 0
         return (noi_tay, r["sub_count"], so_o_co_du_lieu(r["fields"]))
     return sorted(ds, key=diem, reverse=True)
+
+
+def doc_don_len_lai(headers, records_url):
+    """{ID gốc: {ID lên lại lần kế tiếp}}"""
+    url = f"{records_url.rsplit('/tables/', 1)[0]}/tables/{LARK_TABLE_LEN_LAI}/records"
+    ke = {}
+    for it in lay_toan_bang(headers, url):
+        f = it.get("fields") or {}
+        a, b = (extract_text(f.get(f"{c}_raw")) or extract_text(f.get(c)) for c in ("ID gốc", "ID mới 1"))
+        a, b = a.replace(" ", ""), b.replace(" ", "")
+        if a and b and a != b: ke.setdefault(a, set()).add(b)
+    return ke
+
+
+def cac_don_sau(ke, goc):
+    """Mọi đơn được làm lại từ đơn goc (trực tiếp hoặc qua nhiều lần)."""
+    thay, cho = set(), [goc]
+    while cho:
+        for b in ke.get(cho.pop(), ()):
+            if b not in thay: thay.add(b); cho.append(b)
+    return thay
+
+
+def bo_don_da_co_dong(headers, records_url, moi, items):
+    """Đơn A -> B -> C đã có 1 dòng trong bảng (dòng A, ID chốt C) thì không tạo thêm dòng cho B,
+    nếu không mỗi lượt lại tạo ra rồi xóa đi. moi: các dòng mẹ sắp tạo. Trả về các dòng thật sự cần tạo."""
+    if not moi: return moi
+    ke = doc_don_len_lai(headers, records_url)
+    truoc = {}
+    for a, ds in ke.items():
+        for b in ds: truoc.setdefault(b, set()).add(a)
+    sau = {x: cac_don_sau(ke, x) for x in (m["fields"]["ID"] for m in moi)}
+    lien_quan = {x: sau[x] | cac_don_sau(truoc, x) for x in sau}
+    can_tim = set().union(*lien_quan.values())
+    if not can_tim: return moi
+    trong_quet = {it.get("record_id") for it in items}
+    tim = [it for it in search_lark_records_by_ids(headers, records_url, sorted(can_tim)) if it.get("record_id") not in trong_quet]
+    loai_cot, ds_item = lay_loai_cot(headers, records_url), list(items) + tim
+    theo_rec = {it.get("record_id"): it.get("fields") or {} for it in ds_item}
+    dong, _ = build_records_map_from_items(ds_item)
+
+    def dong_dang_giu(x):
+        for d in dong:
+            i = extract_text(d["fields"].get("ID"))
+            if i == x or i not in lien_quan[x]: continue
+            if x in cac_don_sau(ke, i) and d["main_id"] in sau[x]: return i          # x nằm giữa chuỗi, dòng đầu đã có
+            if i in sau[x] and (d["record_id"] not in trong_quet or any(
+                    gia_tri_nhap_tay(theo_rec.get(c), loai_cot) for c in [d["record_id"]] + d["child_records"])): return i
+        return ""
+    giu_lai = []
+    for m in moi:
+        i = dong_dang_giu(m["fields"]["ID"])
+        if i: print(f"   [KHÔNG TẠO] Đơn {m['fields']['ID']}: đã có dòng {i} của cùng đơn làm lại.")
+        else: giu_lai.append(m)
+    return giu_lai
 
 
 def don_dep_toan_bang(headers, records_url, items=None):
@@ -429,9 +935,22 @@ def don_dep_toan_bang(headers, records_url, items=None):
         if r.get("main_id"): theo_id_chot.setdefault(r["main_id"], []).append(r)
 
     me_xoa, con_xoa, cap_nhat, can_kiem_tra = [], [], [], []
+    ke, id_cua = None, lambda r: extract_text(r["fields"].get("ID"))
+    dong_cua = lambda r: [r["record_id"]] + r["child_records"]
+    so_nhap_tay = lambda r: sum(len(gia_tri_nhap_tay(fields_theo_rec.get(x), loai_cot)) for x in dong_cua(r))
     for main_id, ds in theo_id_chot.items():
         if len(ds) < 2: continue
         ds = chon_me_chinh(ds, main_id)
+        # Một đơn làm lại nhiều lần (A -> B -> C): A và B cùng ra ID chốt C -> chỉ giữ 1 dòng.
+        # Ưu tiên dòng có dữ liệu nhập tay, rồi tới đơn đầu tiên (A).
+        chuoi = set()
+        if sum(id_cua(r) != main_id for r in ds) >= 2:
+            if ke is None: ke = doc_don_len_lai(headers, records_url)
+            sau = {id_cua(r): cac_don_sau(ke, id_cua(r)) for r in ds}
+            dau = [a for a in sau if a != main_id and a not in sau[a] and all(b == a or b in sau[a] for b in sau)]
+            if len(dau) == 1:
+                chuoi = set(sau)
+                ds.sort(key=lambda r: (id_cua(r) != main_id, so_nhap_tay(r) > 0, id_cua(r) == dau[0]), reverse=True)
         giu, trung = ds[0], ds[1:]
 
         # Dữ liệu nhập tay đang có ở dòng được giữ (mẹ + con), để so với dòng trùng
@@ -454,7 +973,7 @@ def don_dep_toan_bang(headers, records_url, items=None):
                 continue
 
             # Dòng trùng có con
-            do_code_tao = id_dong == main_id
+            do_code_tao = id_dong == main_id or id_dong in chuoi
             cot_rieng = set()
             for rec in [t["record_id"]] + t["child_records"]:
                 for col, val in gia_tri_nhap_tay(fields_theo_rec.get(rec), loai_cot).items():
@@ -464,7 +983,7 @@ def don_dep_toan_bang(headers, records_url, items=None):
             if XOA_ME_TRUNG_CO_CON and do_code_tao and not cot_rieng:
                 me_xoa.append(t["record_id"]); con_xoa += t["child_records"]; so_xoa += 1
             else:
-                ly_do = ("dòng nối tay, không phải dòng code tạo" if not do_code_tao
+                ly_do = ("2 đơn khác nhau cùng nối sang 1 đơn, xem có phải khách gộp đơn không" if not do_code_tao
                          else f"có dữ liệu nhập tay riêng ở cột: {', '.join(sorted(cot_rieng))}" if cot_rieng
                          else "đang tắt XOA_ME_TRUNG_CO_CON")
                 can_kiem_tra.append(f"{main_id} (dòng ID {id_dong}, {t['sub_count']} con: {ly_do})")
@@ -473,7 +992,8 @@ def don_dep_toan_bang(headers, records_url, items=None):
             cap_nhat.append({"record_id": giu["record_id"], "fields": bo_sung})
             for c in giu["child_records"]:
                 cap_nhat.append({"record_id": c, "fields": bo_sung})
-        print(f"   ID chốt {main_id}: giữ dòng ID {extract_text(giu['fields'].get('ID'))}, {so_xoa} dòng mẹ trùng sẽ xóa")
+        print(f"   ID chốt {main_id}: giữ dòng ID {id_cua(giu)}, xóa {so_xoa} dòng mẹ trùng"
+              + (f" (đơn làm lại nhiều lần: {', '.join(id_cua(t) for t in trung)})" if chuoi else ""))
     if can_kiem_tra:
         print("   !! Dòng mẹ trùng cần kiểm tra tay: " + "; ".join(can_kiem_tra))
 
@@ -499,6 +1019,7 @@ def tai_don_pancake(start_ts, end_ts):
         resp = request_with_retry("GET", url, params=params, timeout=120)
         if resp is None:
             print(f"    !! Bỏ qua trang {page} sau {MAX_RETRIES} lần lỗi")
+            _loi_tai["pancake"] = True
             return {}
         return resp.json() or {}
 
@@ -520,6 +1041,9 @@ def main():
                             "LARK_BASE_APP_TOKEN": LARK_APP_TOKEN}.items() if not v]
     if thieu:
         raise SystemExit(f"🛑 Thiếu biến môi trường: {', '.join(thieu)} (kiểm tra secret và phần env trong file yml).")
+    if CHAY_THU:
+        print(f"=== CHẠY THỬ (bản {PHIEN_BAN}): không ghi gì vào Lark, log lưu ở file log_....txt ===")
+        if not LARK_TABLE_CONG_TY: raise SystemExit("🛑 File .env chưa có LARK_TABLE_ID_CONG_TY (ID bảng Thông tin công ty).")
     lark_token = get_lark_token()
     if not lark_token:
         raise SystemExit("🛑 Lấy Lark token thất bại — kiểm tra LARK_APP_ID / LARK_APP_SECRET.")
@@ -536,7 +1060,24 @@ def main():
     print(f"\n--- BƯỚC 1: TẢI ĐƠN PANCAKE (Cập nhật trong {UPDATED_WITHIN_DAYS} ngày qua) ---")
 
     all_valid_orders = []
-    for order in tai_don_pancake(start_ts, end_ts):
+    don_pos = tai_don_pancake(start_ts, end_ts)
+
+    # Đọc bảng Thông tin công ty SAU khi tải đơn. Khách vừa đổi MST -> tìm thêm đơn cũ của khách
+    # (nhập MST không làm đơn đổi giờ cập nhật, nên đơn tạo lâu sẽ không nằm trong lần quét)
+    dung_bang, ho_so, du_don, id_tim_them = bool(LARK_TABLE_CONG_TY), None, set(), set()
+    if dung_bang:
+        ho_so = tai_ho_so_cong_ty(headers)
+        vua_doi = [ma for ma, ds in (ho_so or {}).items() if any(end_ts * 1000 - h["sua"] < DOI_MST_GAN_DAY_MS for h in ds)]
+        da_tai = {str(o.get("system_id")) for o in don_pos}
+        if vua_doi:
+            ds, du_don = tim_don_cu(vua_doi, end_ts)
+            for o in ds:
+                if str(o.get("system_id")) in da_tai: continue
+                da_tai.add(str(o.get("system_id"))); id_tim_them.add(str(o.get("system_id"))); don_pos.append(o)
+        if vua_doi: print(f"   thêm {len(id_tim_them)} đơn cũ nằm ngoài lần quét")
+
+    id_doanh_thu_thap = set()
+    for order in don_pos:
         # LỌC THẺ: chỉ lấy đơn có "VAT cá nhân" hoặc "VAT công ty"
         tags = order.get("tags") or []
         tag_names = {normalize_tag(t.get("name")) for t in tags if isinstance(t, dict)}
@@ -553,6 +1094,7 @@ def main():
 
         items = order.get("items") or []
         total_qty = sum(int(it.get("quantity") or 0) for it in items)
+        if DUNG_HANG_HOA and doc_so(order.get("total_price")) < DOANH_THU_TOI_THIEU: id_doanh_thu_thap.add(system_id)
         if total_qty <= 0: continue
 
         customer = order.get("customer") or {}
@@ -579,6 +1121,11 @@ def main():
 
         # Đơn chỉ "VAT cá nhân": bỏ qua company_info của POS dù khách có lưu thông tin công ty
         pos_has_company = bool(company and company.get("company_name")) and not chi_ca_nhan
+        # Dùng khi chưa có công ty chắc chắn cho đơn: để trống MST / Tên đơn vị, lấy thông tin giao hàng
+        khong_cong_ty = {"MST": "", "Tên đơn vị": "", "Địa chỉ": shipping.get("full_address") or "",
+                         "SĐT": customer_phone or company_phone, "Email nhận hóa đơn": order_email or ""}
+        ghi_chu = " ".join(str(order.get(k) or "") for k in ("note", "note_print"))
+        tim_mst = re.search(r"(?:MST|mã số thuế)\s*[:：]?\s*(\d(?:[ .]?\d){9,12}(?:-\d{3})?)(?!\d)", ghi_chu, re.I)
 
         if pos_has_company:
             desired_fields["MST"] = chuan_mst(company.get("company_tax_id"))
@@ -593,12 +1140,24 @@ def main():
             desired_fields["Tên đơn vị"] = ""
             desired_fields["Email nhận hóa đơn"] = order_email or ""
 
+        for f in (desired_fields, khong_cong_ty):
+            for c, v in f.items():
+                if str(v).strip().lower() in CHU_RAC: f[c] = ""
+
         all_valid_orders.append({
             "system_id": system_id,
             "fields": desired_fields,
             "has_khac_phuc": has_khac_phuc,
             "has_company": pos_has_company,
-            "chi_ca_nhan": chi_ca_nhan
+            "chi_ca_nhan": chi_ca_nhan,
+            "khong_cong_ty": khong_cong_ty,
+            "ma_khach": [str(m) for m in (customer.get("id"), customer.get("customer_id"), order.get("customer_id")) if m],
+            "tao": doc_gio_pos(order.get("inserted_at")),
+            "gan_the": gio_gan_the(order),
+            "sdt_khach": {so_dt(p) for p in phones if p}, "sdt_don": customer_phone, "sdt_ct": so_dt(comp_phone),
+            "mat_hang": ma_mat_hang(order),
+            "da_huy": str(order.get("status")) in ("6", "7"),
+            "mst_ghi_chu": re.sub(r"[ .]", "", tim_mst.group(1)) if tim_mst else ""
         })
 
     all_valid_orders.reverse()
@@ -607,23 +1166,72 @@ def main():
 
     print(f"-> Đã gom được {len(all_valid_orders)} đơn đạt chuẩn từ Pancake. ({time.time() - t0:.0f} giây)")
 
+    now_ms = int(time.time() * 1000)
+
+    def ap_dung_cong_ty(don, lark_mst="", lark_cb=""):
+        """Trả về (đơn đã thay cụm công ty, kiểu, cảnh báo)."""
+        if not dung_bang or don["chi_ca_nhan"]: return don, "pos", ""
+        kieu, h, cb = chon_cong_ty(don, lark_mst, now_ms, lark_cb) if doc_duoc_bang else ("cho", None, "")
+        if kieu == "pos": return don, kieu, cb
+        if cb: cb = DAU + cb + CUOI
+        elif lark_cb and not lark_cb.startswith(DAU): cb = lark_cb
+        if CHAY_THU or cb:
+            print(f"   [GHÉP] Đơn {don['system_id']} (tạo {gio_vn(don['tao'])}, gắn thẻ {gio_vn(don['gan_the'])}, MST trên bảng: {an(lark_mst) or 'trống'}) -> {kieu}"
+                  + (f": {an(h['mst'])} {an(h['ten'])} ({'nhập ' + gio_vn(h['tao']) if h['tao'] else 'có sẵn trên POS'})" if h else "") + (f" | {an(cb)}" if cb else ""))
+        don = {**don, "has_company": h is not None,
+               "fields": {**don["fields"], **(h["fields"] if h else don["khong_cong_ty"])}}
+        # Công ty không có SĐT riêng (hồ sơ đang lưu SĐT của khách) -> dùng SĐT trên đơn, như trước giờ
+        # (trừ khi ô SĐT công ty trên POS đang ghi đúng số đó)
+        sdt_h = so_dt(h["fields"]["SĐT"]) if h else ""
+        if h and don["sdt_don"] and (not sdt_h or (sdt_h in don["sdt_khach"] and sdt_h != don["sdt_ct"])):
+            don["fields"]["SĐT"] = don["sdt_don"]
+        return don, kieu, cb
+
+    cac_cot = lay_loai_cot(headers, records_url)
+    ghi_ngay_dien = cac_cot.get("Ngày điền xuất VAT") not in LOAI_COT_TU_DONG   # cột loại "Ngày tạo" thì Lark tự điền
+    cot_thuong = {c for c, loai in cac_cot.items() if loai not in LOAI_COT_TU_DONG}
+    code_dien_hang = DUNG_HANG_HOA and all(c in cot_thuong for c in COT_HANG_HOA)
+    print("-> Hàng hóa: " + ("code tự điền từ POS." if code_dien_hang else "đang dùng công thức trên Lark."))
+    co_cot_kiem_tra = dung_bang and COL_KIEM_TRA in cac_cot
+    if dung_bang and not co_cot_kiem_tra: print(f"!! Bảng đơn chưa có cột '{COL_KIEM_TRA}', cảnh báo chỉ nằm trong log.")
+    if dung_bang and COL_MA_KHACH in cac_cot:
+        for o in all_valid_orders:
+            if o["ma_khach"]: o["fields"][COL_MA_KHACH] = o["ma_khach"][0]
+
     print(f"\n--- BƯỚC 2: TRA CỨU ID LIÊN QUAN TRÊN LARK ---")
     matched_items = search_lark_records_by_ids(headers, records_url, system_ids_to_fetch)
     lark_roots, sys_id_to_root = build_records_map_from_items(matched_items)
     print(f"-> Tìm thấy {len(matched_items)} bản ghi có liên quan trên Lark. ({time.time() - t0:.0f} giây)")
 
+    doc_duoc_bang = False
+    if dung_bang:
+        doc_duoc_bang = ho_so is not None and not _loi_tai["pancake"]
+        da_khoa = {r["main_id"] for r in lark_roots
+                   if extract_text(r["fields"].get("Trạng thái")) in TRANG_THAI_KHOA}
+        if doc_duoc_bang:
+            gan_ho_so_vao_don(all_valid_orders, ho_so, start_ts * 1000, du_don, da_khoa)
+            don_ct = [o for o in all_valid_orders if not o["chi_ca_nhan"]]
+            print(f"-> Bảng công ty: {sum(map(len, ho_so.values()))} hồ sơ của {len(ho_so)} khách. "
+                  f"{sum(1 for o in don_ct if o.get('ho_so'))}/{len(don_ct)} đơn công ty khớp mã khách.")
+        else:
+            print("!! Tải thiếu đơn hoặc không đọc được bảng công ty -> lần này không ghi thông tin công ty.")
+
     print("\n--- BƯỚC 3: PHÂN LOẠI & CẬP NHẬT/TẠO MỚI ---")
     moms_to_create = []
     records_to_update = []
+    trang_thai = {it.get("record_id"): extract_text((it.get("fields") or {}).get("Trạng thái")) for it in matched_items}
     so_xoa_cong_ty = 0
     so_dien_lai_mst = 0
 
     for lark_record in lark_roots:
         main_id = lark_record.get("main_id")
         if main_id in pancake_data_map:
-            pos_order = pancake_data_map[main_id]
-            fields_to_apply = pos_order["fields"]
             lark_fields = lark_record["fields"]
+            if dung_bang and trang_thai.get(lark_record["record_id"], "") in TRANG_THAI_KHOA: continue
+            pos_order, kieu, canh_bao = ap_dung_cong_ty(pancake_data_map[main_id],
+                                                        chuan_mst(extract_text(lark_fields.get("MST"))),
+                                                        chu(lark_fields.get(COL_KIEM_TRA)))
+            fields_to_apply = pos_order["fields"]
             chi_ca_nhan = pos_order["chi_ca_nhan"]
 
             # Trên Lark đã có thông tin công ty (thường là tự điền tay)?
@@ -632,10 +1240,16 @@ def main():
             # POS đang trả về công ty KHÁC với công ty đã điền trên Lark (khách đặt tiếp cho công ty thứ 2)
             # -> bỏ qua cả cụm công ty, giữ nguyên dữ liệu đơn này
             ly_do_cung = ly_do_cung_cong_ty(lark_fields, fields_to_apply) if pos_order["has_company"] else ""
+            if kieu == "chac": ly_do_cung = ly_do_cung or "ghep_theo_gio"
             bo_qua_cong_ty = pos_order["has_company"] and not ly_do_cung
+            # Gắn công ty mới vào đơn -> ghi cả ô trống, để không sót địa chỉ / email của công ty cũ hoặc địa chỉ giao hàng
+            ten_l, ten_p = bo_dau(extract_text(lark_fields.get("Tên đơn vị"))), bo_dau(fields_to_apply.get("Tên đơn vị"))
+            doi_cong_ty = kieu in ("chac", "ke_thua") and not bo_qua_cong_ty and (
+                not trung_mst(extract_text(lark_fields.get("MST")), fields_to_apply.get("MST"))
+                or bool(ten_l and ten_p and SequenceMatcher(None, ten_l, ten_p).ratio() < NGUONG_TEN_GIONG))
             if bo_qua_cong_ty:
                 print(f"   [GIỮ NGUYÊN] Đơn {main_id}: POS đang là công ty khác "
-                      f"(POS: {fields_to_apply.get('MST')} / Lark: {extract_text(lark_fields.get('MST'))}), không ghi đè.")
+                      f"(POS: {an(fields_to_apply.get('MST'))} / Lark: {an(extract_text(lark_fields.get('MST')))}), không ghi đè.")
 
             dien_lai_mst = (pos_order["has_company"] and lark_has_company and not bo_qua_cong_ty
                             and not chuan_mst(extract_text(lark_fields.get("MST"))) and bool(fields_to_apply.get("MST")))
@@ -652,8 +1266,9 @@ def main():
                         update_payload[key] = new_val
                     continue
 
-                # 1. Không bao giờ ghi ô trống đè lên dữ liệu trên Lark
-                if not new_val: continue
+                # 1. Không ghi ô trống đè lên dữ liệu trên Lark (trừ khi gắn công ty mới vào đơn)
+                if (not new_val and not (doi_cong_ty and key in COMPANY_FIELDS)
+                        and extract_text(lark_fields.get(key)).lower() not in CHU_RAC): continue
 
                 # 2. POS không có thông tin công ty nhưng Lark đã có -> giữ nguyên cụm thông tin công ty trên Lark
                 #    (chỉ áp dụng cho đơn "VAT công ty"; đơn chỉ "VAT cá nhân" đã được xử lý ở mục 0)
@@ -667,10 +1282,10 @@ def main():
                 so_xoa_cong_ty += 1
             if dien_lai_mst and update_payload.get("MST"):
                 so_dien_lai_mst += 1
-                ly_do_txt = {"giong_ten": f"tên giống POS khi bỏ dấu ('{fields_to_apply.get('Tên đơn vị')}')",
+                ly_do_txt = {"giong_ten": f"tên giống POS khi bỏ dấu ('{an(fields_to_apply.get('Tên đơn vị'))}')",
                              "lark_thieu_mst": "tên khác POS nhưng Lark chưa có MST"}.get(ly_do_cung, ly_do_cung)
                 print(f"   [ĐIỀN LẠI MST] Đơn {main_id}: Lark có tên đơn vị "
-                      f"'{extract_text(lark_fields.get('Tên đơn vị'))}' nhưng chưa có MST -> điền MST {update_payload['MST']} "
+                      f"'{an(extract_text(lark_fields.get('Tên đơn vị')))}' nhưng chưa có MST -> điền MST {an(update_payload['MST'])} "
                       f"và cập nhật lại thông tin công ty từ POS. Lý do coi là cùng công ty: {ly_do_txt}.")
 
             # 3. MST sale tự điền trên Lark có khoảng trắng -> làm sạch
@@ -678,9 +1293,14 @@ def main():
             if "MST" not in update_payload and mst_lark and mst_lark != chuan_mst(mst_lark):
                 update_payload["MST"] = chuan_mst(mst_lark)
 
+            # 4. Cột "Cần kiểm tra": ghi khi có cảnh báo, xóa khi đã rõ
+            if co_cot_kiem_tra and kieu not in ("pos", "cho") or (co_cot_kiem_tra and pos_order["chi_ca_nhan"]):
+                if chu(lark_fields.get(COL_KIEM_TRA)) != canh_bao: update_payload[COL_KIEM_TRA] = canh_bao
+
             if update_payload:
                 records_to_update.append({"record_id": lark_record["record_id"], "fields": update_payload})
                 for child_id in lark_record.get("child_records", []):
+                    if dung_bang and trang_thai.get(child_id, "") in TRANG_THAI_KHOA: continue
                     records_to_update.append({"record_id": child_id, "fields": update_payload})
                 lark_record["fields"].update(update_payload)
 
@@ -689,15 +1309,18 @@ def main():
         desired_fields = order_data["fields"]
         has_khac_phuc = order_data["has_khac_phuc"]
 
-        if system_id not in sys_id_to_root:
+        if system_id not in sys_id_to_root and system_id not in id_tim_them and system_id not in id_doanh_thu_thap:   # đơn cũ tìm thêm: chỉ sửa, không tạo dòng
             if has_khac_phuc: continue
             else:
+                don, kieu, canh_bao = ap_dung_cong_ty(order_data)
+                desired_fields = {**don["fields"], **({COL_KIEM_TRA: canh_bao} if co_cot_kiem_tra else {})}
                 desired_fields = {k: v for k, v in desired_fields.items() if str(v or "").strip()}
                 desired_fields["ID"] = system_id
-                desired_fields["Ngày điền xuất VAT"] = today_str
+                if ghi_ngay_dien: desired_fields["Ngày điền xuất VAT"] = today_str
                 moms_to_create.append({"fields": desired_fields})
                 sys_id_to_root[system_id] = True
 
+    moms_to_create = bo_don_da_co_dong(headers, records_url, moms_to_create, matched_items)
     print(f"-> Chuẩn bị cập nhật {len(records_to_update)} dòng và tạo mới {len(moms_to_create)} đơn mẹ...")
     if so_xoa_cong_ty:
         print(f"-> Trong đó {so_xoa_cong_ty} đơn mẹ chỉ có thẻ VAT cá nhân sẽ bị xóa thông tin công ty.")
@@ -722,6 +1345,24 @@ def main():
 
     seen_rec_ids = set()
     subs_to_create = []
+    sua_hang, xoa_du = [], []
+    don_theo_id = {str(o.get("system_id")): o for o in don_pos}
+    theo_rec = {it.get("record_id"): it.get("fields") or {} for it in fresh_items}
+
+    def lay_don(ma):
+        if ma and ma not in don_theo_id: don_theo_id[ma] = tim_don_pos(ma)
+        return don_theo_id.get(ma)
+
+    def dinh_dang(fields):
+        """Chỉ giữ cột ghi được; cột số ghi số, cột chữ ghi chữ."""
+        return {c: (float(v) if cac_cot[c] == 2 else str(int(v) if isinstance(v, float) and v % 1 == 0 else v))
+                for c, v in fields.items() if c in cot_thuong}
+
+    def can_sua(rid, moi):
+        cu = theo_rec.get(rid) or {}
+        khac = {c: v for c, v in dinh_dang(moi).items()
+                if (doc_so(cu.get(c)) != v or not extract_text(cu.get(c)) if isinstance(v, float) else extract_text(cu.get(c)) != v.strip())}
+        if khac: sua_hang.append({"record_id": rid, "fields": khac})
 
     # Dòng mẹ trùng ID chốt: chỉ tạo con cho dòng chính, dòng trùng để bước 5 xử lý
     nhom_me = {}
@@ -735,23 +1376,58 @@ def main():
         seen_rec_ids.add(rec_id)
 
         old_fields = parent_info["fields"]
+        hang_them = []
+        if code_dien_hang:
+            id_cu = extract_text(old_fields.get("ID"))
+            id_chot = extract_text(old_fields.get("ID chốt")) or extract_text(old_fields.get("ID mới")) or id_cu
+            don_cu = lay_don(id_cu)
+            don_moi = lay_don(id_chot) if id_chot != id_cu else None
+            don_chot = don_moi or don_cu
+            don_hang = chon_don_lay_hang(don_cu, don_moi)
+            if not don_hang or (id_chot != id_cu and not don_moi): continue    # chưa đọc đủ đơn -> lần sau làm
+            hang, mau = hang_cua_don(don_hang)
+            giam = doc_so(don_chot.get("total_discount"))
+            if giam > 0: hang[("Sản phẩm tặng", -giam)] = 1.0
+            if not hang: continue                                             # đơn không còn hàng tính tiền -> giữ nguyên
+            tt_cu, tt_moi = ten_trang_thai(don_cu), ten_trang_thai(don_moi)
+            chung = {"Sản phẩm": ";\n".join(mau), "Giảm giá": giam}
+            if tt_cu: chung["Trạng thái cũ"] = tt_cu
+            if tt_moi or not don_moi: chung["Trạng thái mới"] = tt_moi
+            tt = tt_cu if (tt_moi or tt_cu) == "Đã huỷ" else (tt_moi or tt_cu)
+            if tt: chung["Trạng thái"] = tt
+            con = sorted(parent_info["child_records"], key=lambda c: doc_so((theo_rec.get(c) or {}).get("STT")))
+            gan, them, thua = xep_hang_vao_dong(hang, [(rec_id, old_fields)] + [(c, theo_rec.get(c) or {}) for c in con])
+            gia_tri = lambda h: {"Hàng hóa": h[0], "Đơn giá thực tế": float(h[1]), "Số lượng thực tế": float(h[2]), **chung}
+            for rid, h in gan.items(): can_sua(rid, gia_tri(h))
+            for rid, f in thua:
+                if any(extract_text(f.get(c)) for c in COT_NHAP_TAY_HANG):
+                    ten = extract_text(f.get("Hàng hóa"))
+                    if not ten.startswith("⚠"): ten = f"⚠ Đã bỏ khỏi đơn: {ten}"
+                    can_sua(rid, {"Hàng hóa": ten, "Số lượng thực tế": 0.0})
+                else: xoa_du.append(rid)
+            hang_them = [dinh_dang(gia_tri(h)) for h in them]
         so_hang_hoa = get_number(old_fields.get("Số hàng hóa"))
-        needed_subs = max(0, so_hang_hoa - 1) - parent_info["sub_count"]
+        needed_subs = len(hang_them) if code_dien_hang else max(0, so_hang_hoa - 1) - parent_info["sub_count"]
 
         if needed_subs > 0:
             safe_sub_fields = {COL_MUC_ME: [rec_id]}
             parent_id_value = extract_text(old_fields.get("ID")) or parent_info.get("main_id")
             if parent_id_value: safe_sub_fields["ID"] = parent_id_value
-            for col in ["Tên người mua", "CCCD", "MST", "Tên đơn vị", "Địa chỉ", "SĐT", "Email nhận hóa đơn", "Ngày điền xuất VAT"]:
+            for col in ["Tên người mua", "CCCD", "MST", "Tên đơn vị", "Địa chỉ", "SĐT", "Email nhận hóa đơn", "Ngày điền xuất VAT", COL_MA_KHACH]:
                 val = extract_text(old_fields.get(col))
                 if col == "MST": val = chuan_mst(val)
+                if col == "Ngày điền xuất VAT" and not ghi_ngay_dien: continue
                 if val: safe_sub_fields[col] = val
-            for _ in range(needed_subs):
-                subs_to_create.append({"fields": safe_sub_fields})
+            for k in range(needed_subs):
+                subs_to_create.append({"fields": {**safe_sub_fields, **(hang_them[k] if code_dien_hang else {})}})
 
     con_moi = []
     added_subs_count = batch_execute_lark(headers, records_url, subs_to_create, action="create",
                                           ket_qua=con_moi) if subs_to_create else 0
+    if sua_hang: print(f"-> Sửa hàng hóa / trạng thái: {batch_execute_lark(headers, records_url, sua_hang, action='update')} dòng")
+    if xoa_du:
+        print(f"-> Xóa {xoa_records(headers, records_url, xoa_du)} dòng con thừa (đơn đã bớt hàng)")
+        fresh_items = [it for it in fresh_items if it.get("record_id") not in set(xoa_du)]
     fresh_items += con_moi   # dòng con vừa tạo -> đưa vào để bước 5 tính đúng số con
 
     print(f"-> Thêm con: {added_subs_count} ({time.time() - t0:.0f} giây)")
