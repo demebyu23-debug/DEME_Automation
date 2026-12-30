@@ -16,7 +16,7 @@ for _s in (sys.stdout, sys.stderr):      # để in được tiếng Việt trê
     if hasattr(_s, "reconfigure"): _s.reconfigure(encoding="utf-8", errors="replace")
 load_dotenv()
 
-PHIEN_BAN = "2026-12-29.5"
+PHIEN_BAN = "2026-12-30.1"
 
 
 class _InKemFile:
@@ -590,48 +590,27 @@ def can_tim_don_cu(sua, now_ms):
 
 
 def tim_don_cu(ds_ma, now_s):
-    """Đơn tạo trong SO_NGAY_TIM_LAI ngày của các khách vừa đổi MST. API không lọc đơn theo mã khách được, nên tìm theo SĐT khách;
-    khách nào tìm SĐT không ra thì tải đơn của cả khoảng ngày rồi tự lọc. Trả về (đơn, {khách đã thấy đủ đơn})."""
-    goc = f"https://pos.pages.fm/api/v1/shops/{PANCAKE_SHOP_ID}"
-    tu = now_s - SO_NGAY_TIM_LAI * 86400
-    cua = lambda o, ma: ma in ((o.get("customer") or {}).get("id"), (o.get("customer") or {}).get("customer_id"))
+    """Đơn tạo trong SO_NGAY_TIM_LAI ngày của các khách vừa đổi MST. POS không lọc đơn theo mã khách và cũng không tra được
+    khách theo mã (trả về 0 khách), nên tải đơn của cả khoảng ngày (song song) rồi tự lọc. Trả về (đơn, {khách đã thấy đủ đơn})."""
+    url, t = f"https://pos.pages.fm/api/v1/shops/{PANCAKE_SHOP_ID}/orders", time.time()
+    ma_can = set(ds_ma)
+    cua = lambda o: ma_can & {(o.get("customer") or {}).get("id"), (o.get("customer") or {}).get("customer_id")}
 
-    def lay(duong, **q):
-        resp = request_with_retry("GET", f"{goc}/{duong}", params={"api_key": PANCAKE_API_KEY, **q}, timeout=120)
-        return (resp.json() or {}) if resp is not None else {}
+    def tai(trang):
+        resp = request_with_retry("GET", url, timeout=120, params={
+            "api_key": PANCAKE_API_KEY, "page_number": trang, "page_size": PANCAKE_PAGE_SIZE, "status": "-1",
+            "updateStatus": "inserted_at", "startDateTime": now_s - SO_NGAY_TIM_LAI * 86400, "endDateTime": now_s})
+        return (resp.json() or {}) if resp is not None else None
 
-    don, du, con_lai = [], set(), []
-    def tim_1_khach(ma):
-        ds_kh = lay("customers", customer_ids=ma).get("data") or []
-        # mã khách trong đơn có thể khác mã POS trả về (khách gộp nhiều kênh) -> POS trả đúng 1 khách thì lấy luôn khách đó
-        kh = next((c for c in ds_kh if ma in (str(c.get("id")), str(c.get("customer_id")))), ds_kh[0] if len(ds_kh) == 1 else {})
-        if not kh.get("phone_numbers"): print(f"   khách {ma[:8]}: POS trả {len(ds_kh)} khách, không có SĐT để tìm")
-        thay, day_du = {}, True
-        for sdt in {so_dt(p) for p in kh.get("phone_numbers") or [] if p}:
-            b = lay("orders", search=sdt, page_number=1, page_size=100, status="-1")
-            print(f"   tìm SĐT khách {ma[:8]}: {len(b.get('data') or [])} đơn, {b.get('total_pages')} trang, "
-                  f"{sum(cua(o, ma) for o in b.get('data') or [])} đơn đúng khách")
-            if int(b.get("total_pages") or 1) > 1: day_du = False
-            thay.update({str(o.get("system_id")): o for o in b.get("data") or [] if cua(o, ma)})
-        return ma, thay, day_du
-
-    with ThreadPoolExecutor(max_workers=SO_LUONG_SONG_SONG) as ex: ket_qua = list(ex.map(tim_1_khach, ds_ma))
-    for ma, thay, day_du in ket_qua:
-        if thay and day_du:
-            du.add(ma)
-            don += [o for o in thay.values() if (doc_gio_pos(o.get("inserted_at")) or 0) >= tu * 1000]
-        else: con_lai.append(ma)
-    if con_lai:
-        trang, tong = 1, 1
-        while trang <= min(tong, 40):
-            b = lay("orders", page_number=trang, page_size=PANCAKE_PAGE_SIZE, status="-1", updateStatus="inserted_at",
-                    startDateTime=tu, endDateTime=now_s)
-            if not b.get("data"): break
-            tong = int(b.get("total_pages") or 1)
-            don += [o for o in b["data"] if any(cua(o, ma) for ma in con_lai)]
-            trang += 1
-        if trang > tong: du |= set(con_lai)
-    print(f"-> {len(ds_ma)} khách vừa đổi MST: tìm theo SĐT được {len(ds_ma) - len(con_lai)} khách, {len(con_lai)} khách phải quét {SO_NGAY_TIM_LAI} ngày")
+    dau = tai(1)
+    tong = int((dau or {}).get("total_pages") or 1)
+    with ThreadPoolExecutor(max_workers=SO_LUONG_SONG_SONG) as ex:
+        cac_trang = [dau, *ex.map(tai, range(2, min(tong, 40) + 1))]
+    don = [o for b in cac_trang for o in (b or {}).get("data") or [] if cua(o)]
+    # Thiếu trang nào thì không coi là đã thấy đủ đơn của khách
+    du = set() if tong > 40 or any(b is None or not b.get("data") for b in cac_trang) else ma_can
+    print(f"-> {len(ma_can)} khách vừa đổi MST: tải đơn {SO_NGAY_TIM_LAI} ngày để tìm, thấy {len(don)} đơn ({tong} trang, {time.time() - t:.0f} giây)"
+          + ("" if du else " !! tải thiếu trang, lần sau tìm lại"))
     return don, du
 
 

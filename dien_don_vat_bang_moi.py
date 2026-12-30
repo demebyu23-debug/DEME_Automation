@@ -96,8 +96,21 @@ def cho_khac(a, b):
     return "⚠ " + "\n".join(ra) if ra else ""
 
 
-def doc_hai_bang():
-    """Đọc các đơn vừa quét ở cả 2 bảng, ghép dòng của cùng 1 đơn."""
+def id_dang_bao(H, url_moi):
+    """ID các dòng ở bảng mới đang có cảnh báo khác bảng cũ. Đơn lâu không cập nhật nằm ngoài lần quét, không xét lại thì cảnh báo nằm mãi."""
+    ra, trang = set(), ""
+    while True:
+        resp = D.request_with_retry("POST", f"{url_moi}/search", headers=H, params={"page_size": 500, **({"page_token": trang} if trang else {})},
+                                    json={"field_names": ["ID"], "filter": {"conjunction": "and", "conditions": [{"field_name": COT_KHAC, "operator": "isNotEmpty", "value": []}]}})
+        if resp is None: return ra
+        d = resp.json().get("data") or {}
+        ra |= {D.extract_text((it.get("fields") or {}).get("ID")) for it in d.get("items") or []}
+        if not d.get("has_more"): return ra - {""}
+        trang = d.get("page_token")
+
+
+def doc_hai_bang(xet_lai=False):
+    """Đọc các đơn vừa quét ở cả 2 bảng, ghép dòng của cùng 1 đơn. xet_lai: thêm các đơn cũ đang có cảnh báo."""
     tk = D.get_lark_token()
     if not tk: raise SystemExit("🛑 Lấy Lark token thất bại")
     H = {"Authorization": f"Bearer {tk}", "Content-Type": "application/json"}
@@ -108,6 +121,9 @@ def doc_hai_bang():
     pos = {str(o.get("system_id")): o for o in D.tai_don_pancake(now - D.UPDATED_WITHIN_DAYS * 86400, now) if the(o) & D.VAT_TAGS}
     ids = list(pos)
     if not ids: raise SystemExit("🛑 Không tải được đơn nào từ Pancake, chưa so.")
+    if xet_lai and D.lay_loai_cot(H, url_moi).get(COT_KHAC) == 1:
+        them = id_dang_bao(H, url_moi) - set(ids)
+        if them: print(f"-> Xét lại thêm {len(them)} đơn cũ đang có cảnh báo"); ids += sorted(them)
     moi, cu = D.search_lark_records_by_ids(H, url_moi, ids), D.search_lark_records_by_ids(H, url_cu, ids)
     if not moi or not cu: raise SystemExit("🛑 Không đọc được một trong hai bảng, chưa so.")
     me_moi, _ = D.build_records_map_from_items(moi)
@@ -155,7 +171,7 @@ def lay_mst_bang_cu():
 
 def so_sanh():
     print(f"\n--- SO BẢNG MỚI VỚI BẢNG CŨ (đơn cập nhật trong {D.UPDATED_WITHIN_DAYS} ngày qua) ---")
-    H, url_moi, pos, the, id_cua, cap, me_moi, me_cu, f_moi, f_cu = doc_hai_bang()
+    H, url_moi, pos, the, id_cua, cap, me_moi, me_cu, f_moi, f_cu = doc_hai_bang(True)
     co_cot = D.lay_loai_cot(H, url_moi).get(COT_KHAC) == 1
     ghi, khac = [], []
     for a, r in cap:
